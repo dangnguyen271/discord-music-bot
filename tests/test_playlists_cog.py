@@ -33,3 +33,11 @@ def test_show_description_truncates_with_more_line():
     assert len(lines) == SHOW_LIMIT + 1
     assert lines[SHOW_LIMIT - 1].startswith(f"{SHOW_LIMIT}. ")
     assert lines[-1] == "…and 7 more"
+
+
+def test_plural():
+    from musicbot.cogs.playlists import _plural
+
+    assert _plural(1) == "1 track"
+    assert _plural(0) == "0 tracks"
+    assert _plural(5) == "5 tracks"

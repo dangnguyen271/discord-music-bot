@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Literal
 
 import discord
@@ -47,7 +48,7 @@ def _looks_like_url(text: str) -> bool:
         return True
 
 
-def _label(track: Track) -> str:
+def track_label(track: Track) -> str:
     title = f"**{escape_markdown(track.title)}**"
     if track.is_live:
         return f"{title} (live)"
@@ -70,7 +71,7 @@ class MusicCog(commands.Cog, name="Music"):
 
     # --- helpers -------------------------------------------------------------
 
-    async def _send(self, interaction: discord.Interaction, content: str, *, ephemeral: bool = False) -> None:
+    async def send(self, interaction: discord.Interaction, content: str, *, ephemeral: bool = False) -> None:
         if not interaction.response.is_done():
             await interaction.response.send_message(content, ephemeral=ephemeral)
             return
@@ -130,7 +131,7 @@ class MusicCog(commands.Cog, name="Music"):
             await player.connect(channel)
         except (discord.ClientException, TimeoutError):
             log.warning("Could not connect to %s in guild %s", channel.id, player.guild_id, exc_info=True)
-            await self._send(interaction, f"Couldn't join {channel.mention} — try again.", ephemeral=True)
+            await self.send(interaction, f"Couldn't join {channel.mention} — try again.", ephemeral=True)
             return False
         return True
 
@@ -138,7 +139,7 @@ class MusicCog(commands.Cog, name="Music"):
         """Apply the voice-channel rules; send the ephemeral refusal and return None if refused."""
         player, decision, channel, refusal = self._check_voice(interaction, wants_join)
         if refusal is not None:
-            await self._send(interaction, refusal, ephemeral=True)
+            await self.send(interaction, refusal, ephemeral=True)
             return None
         if not await self._join(interaction, player, decision, channel):
             return None
@@ -252,12 +253,12 @@ class MusicCog(commands.Cog, name="Music"):
             return
         if action == "skip":
             if not await player.skip():
-                await self._send(interaction, "Nothing is playing.", ephemeral=True)
+                await self.send(interaction, "Nothing is playing.", ephemeral=True)
             else:
                 await interaction.response.defer()  # track_start / queue_end update the panel
             return
         if action == "pause" and not (player.pause() or player.resume()):
-            await self._send(interaction, "Nothing is playing.", ephemeral=True)
+            await self.send(interaction, "Nothing is playing.", ephemeral=True)
             return
         if action == "loop":
             player.queue.loop = _NEXT_LOOP[player.queue.loop]
@@ -271,10 +272,18 @@ class MusicCog(commands.Cog, name="Music"):
 
     # --- commands ------------------------------------------------------------
 
-    @app_commands.command(name="play", description="Play a song or playlist (URL or search)")
-    @app_commands.describe(query="URL or search text", play_next="Put it at the front of the queue")
-    @app_commands.rename(play_next="next")
-    async def play(self, interaction: discord.Interaction, query: str, play_next: bool = False) -> None:
+    async def play_tracks(
+        self,
+        interaction: discord.Interaction,
+        resolve: Callable[[], Awaitable[tuple[list[Track], str]]],
+        *,
+        play_next: bool,
+    ) -> None:
+        """Shared /play flow: voice pre-check, defer, join, resolve, enqueue, reply.
+
+        `resolve` returns (tracks, summary); summary is the reply used when several tracks are added.
+        It may raise ResolveError.
+        """
         player, decision, channel, refusal = self._check_voice(interaction, wants_join=True)
         if refusal is not None:
             await interaction.response.send_message(refusal, ephemeral=True)
@@ -283,35 +292,45 @@ class MusicCog(commands.Cog, name="Music"):
         if not await self._join(interaction, player, decision, channel):
             return
         try:
-            result = await self.bot.resolver.resolve(query, interaction.user.id)
+            tracks, summary = await resolve()
         except ResolveError as e:
-            await self._send(interaction, str(e), ephemeral=True)
+            await self.send(interaction, str(e), ephemeral=True)
             return
         if not self._connected(player):
-            await self._send(interaction, "I left the voice channel — try /play again.", ephemeral=True)
+            await self.send(interaction, "I left the voice channel — try /play again.", ephemeral=True)
             return
         if decision is VoiceDecision.JOIN or player.text_channel_id is None:
             player.text_channel_id = interaction.channel_id
             player.panel_message_id = None
         starts_now = player.queue.current is None and (play_next or len(player.queue) == 0)
-        added = await player.enqueue(result.tracks, front=play_next)
-        wanted = len(result.tracks)
+        added = await player.enqueue(tracks, front=play_next)
+        wanted = len(tracks)
         if added == 0:
-            await self._send(interaction, f"Queue is full ({player.queue.max_size} tracks).", ephemeral=True)
+            await self.send(interaction, f"Queue is full ({player.queue.max_size} tracks).", ephemeral=True)
         elif added < wanted:
-            await self._send(interaction, f"Added {added} of {wanted} — queue full")
+            await self.send(interaction, f"Added {added} of {wanted} — queue full")
         elif wanted == 1:
             if starts_now:
-                text = f"Now playing {_label(result.tracks[0])}"
+                text = f"Now playing {track_label(tracks[0])}"
             else:
                 position = 1 if play_next else len(player.queue)
-                text = f"Added {_label(result.tracks[0])} — position {position}"
-            await self._send(interaction, text)
+                text = f"Added {track_label(tracks[0])} — position {position}"
+            await self.send(interaction, text)
         else:
-            text = f"Added {escape_markdown(result.label)}"
-            if result.total_found > wanted:
-                text += f" (first {wanted} of {result.total_found})"
-            await self._send(interaction, text + (" — starting now" if starts_now else ""))
+            await self.send(interaction, summary + (" — starting now" if starts_now else ""))
+
+    @app_commands.command(name="play", description="Play a song or playlist (URL or search)")
+    @app_commands.describe(query="URL or search text", play_next="Put it at the front of the queue")
+    @app_commands.rename(play_next="next")
+    async def play(self, interaction: discord.Interaction, query: str, play_next: bool = False) -> None:
+        async def resolve() -> tuple[list[Track], str]:
+            result = await self.bot.resolver.resolve(query, interaction.user.id)
+            summary = f"Added {escape_markdown(result.label)}"
+            if result.total_found > len(result.tracks):
+                summary += f" (first {len(result.tracks)} of {result.total_found})"
+            return result.tracks, summary
+
+        await self.play_tracks(interaction, resolve, play_next=play_next)
 
     @play.autocomplete("query")
     async def play_autocomplete(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
@@ -329,16 +348,16 @@ class MusicCog(commands.Cog, name="Music"):
         player = self.bot.players.get(interaction.guild_id)
         q = player.queue
         if q.current is None and len(q) == 0:
-            await self._send(interaction, "The queue is empty.", ephemeral=True)
+            await self.send(interaction, "The queue is empty.", ephemeral=True)
             return
         pages = max(1, math.ceil(len(q) / PAGE_SIZE))
         page = min(page, pages)
         start = (page - 1) * PAGE_SIZE
         lines = []
         if q.current is not None:
-            lines += [f"Now playing: {_label(q.current)}", ""]
+            lines += [f"Now playing: {track_label(q.current)}", ""]
         for i, t in enumerate(q.upcoming[start : start + PAGE_SIZE], start + 1):
-            lines.append(f"`{i}.` {_label(t)}")
+            lines.append(f"`{i}.` {track_label(t)}")
         if not len(q):
             lines.append("Nothing queued after this track.")
         autoplay = "on" if self.bot.storage.get_settings(player.guild_id).autoplay else "off"
@@ -355,34 +374,34 @@ class MusicCog(commands.Cog, name="Music"):
             return
         current = player.queue.current
         if current is None or not await player.skip():
-            await self._send(interaction, "Nothing is playing.", ephemeral=True)
+            await self.send(interaction, "Nothing is playing.", ephemeral=True)
             return
-        await self._send(interaction, f"Skipped {_label(current)}")
+        await self.send(interaction, f"Skipped {track_label(current)}")
 
     @app_commands.command(name="pause", description="Pause playback")
     async def pause(self, interaction: discord.Interaction) -> None:
         if (player := await self.ensure_voice(interaction, wants_join=False)) is None:
             return
         if not player.pause():
-            await self._send(interaction, "Nothing is playing.", ephemeral=True)
+            await self.send(interaction, "Nothing is playing.", ephemeral=True)
             return
-        await self._send(interaction, "Paused.")
+        await self.send(interaction, "Paused.")
 
     @app_commands.command(name="resume", description="Resume playback")
     async def resume(self, interaction: discord.Interaction) -> None:
         if (player := await self.ensure_voice(interaction, wants_join=False)) is None:
             return
         if not player.resume():
-            await self._send(interaction, "Nothing is paused.", ephemeral=True)
+            await self.send(interaction, "Nothing is paused.", ephemeral=True)
             return
-        await self._send(interaction, "Resumed.")
+        await self.send(interaction, "Resumed.")
 
     @app_commands.command(name="stop", description="Clear the queue and leave the voice channel")
     async def stop(self, interaction: discord.Interaction) -> None:
         if (player := await self.ensure_voice(interaction, wants_join=False)) is None:
             return
         # Reply first: disconnecting waits on the gateway and can outlast the 3 s deadline.
-        await self._send(interaction, "Stopped and cleared the queue.")
+        await self.send(interaction, "Stopped and cleared the queue.")
         await player.stop()
 
     @app_commands.command(name="nowplaying", description="Show the now-playing panel here")
@@ -390,7 +409,7 @@ class MusicCog(commands.Cog, name="Music"):
         player = self.bot.players.get(interaction.guild_id)
         embed = self._panel_embed(player)
         if embed is None:
-            await self._send(interaction, "Nothing is playing.", ephemeral=True)
+            await self.send(interaction, "Nothing is playing.", ephemeral=True)
             return
         old_channel, old_message = player.text_channel_id, player.panel_message_id
         await interaction.response.send_message(embed=embed, view=PanelView(self))
@@ -406,9 +425,9 @@ class MusicCog(commands.Cog, name="Music"):
         try:
             player.set_volume(level)
         except ValueError as e:
-            await self._send(interaction, str(e), ephemeral=True)
+            await self.send(interaction, str(e), ephemeral=True)
             return
-        await self._send(interaction, f"Volume set to {level}%")
+        await self.send(interaction, f"Volume set to {level}%")
 
     @app_commands.command(name="seek", description="Jump to a position in the current track")
     @app_commands.describe(position='e.g. "1:23", "83" or "1:02:03"')
@@ -418,31 +437,31 @@ class MusicCog(commands.Cog, name="Music"):
         try:
             seconds = parse_timestamp(position)
         except ValueError:
-            await self._send(interaction, 'Use a time like "1:23", "83" or "1:02:03".', ephemeral=True)
+            await self.send(interaction, 'Use a time like "1:23", "83" or "1:02:03".', ephemeral=True)
             return
         try:
             await player.seek(seconds)
         except ValueError as e:
-            await self._send(interaction, str(e), ephemeral=True)
+            await self.send(interaction, str(e), ephemeral=True)
             return
-        await self._send(interaction, f"Seeked to {format_duration(seconds)}")
+        await self.send(interaction, f"Seeked to {format_duration(seconds)}")
 
     @app_commands.command(name="loop", description="Set the loop mode")
     async def loop(self, interaction: discord.Interaction, mode: Literal["off", "track", "queue"]) -> None:
         if (player := await self.ensure_voice(interaction, wants_join=False)) is None:
             return
         player.queue.loop = LoopMode(mode)
-        await self._send(interaction, f"Loop: {mode}")
+        await self.send(interaction, f"Loop: {mode}")
 
     @app_commands.command(name="shuffle", description="Shuffle the upcoming tracks")
     async def shuffle(self, interaction: discord.Interaction) -> None:
         if (player := await self.ensure_voice(interaction, wants_join=False)) is None:
             return
         if len(player.queue) < 2:
-            await self._send(interaction, "Not enough tracks to shuffle.", ephemeral=True)
+            await self.send(interaction, "Not enough tracks to shuffle.", ephemeral=True)
             return
         player.queue.shuffle()
-        await self._send(interaction, f"Shuffled {len(player.queue)} tracks")
+        await self.send(interaction, f"Shuffled {len(player.queue)} tracks")
 
     @app_commands.command(name="remove", description="Remove a track from the queue")
     @app_commands.describe(position="Position as shown in /queue")
@@ -452,21 +471,21 @@ class MusicCog(commands.Cog, name="Music"):
         try:
             track = player.queue.remove(position)
         except IndexError:
-            await self._send(interaction, f"There's no track at position {position}.", ephemeral=True)
+            await self.send(interaction, f"There's no track at position {position}.", ephemeral=True)
             return
-        await self._send(interaction, f"Removed {_label(track)}")
+        await self.send(interaction, f"Removed {track_label(track)}")
 
     @app_commands.command(name="autoplay", description="Turn autoplay on or off")
     async def autoplay(self, interaction: discord.Interaction, enabled: bool) -> None:
         if (player := await self._settings_guard(interaction)) is None:
             return
         self.bot.storage.set_autoplay(player.guild_id, enabled)
-        await self._send(interaction, f"Autoplay {'on' if enabled else 'off'}")
+        await self.send(interaction, f"Autoplay {'on' if enabled else 'off'}")
 
     async def cog_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
         log.error("Command %s failed", interaction.command and interaction.command.name, exc_info=error)
         try:
-            await self._send(interaction, "Something went wrong.", ephemeral=True)
+            await self.send(interaction, "Something went wrong.", ephemeral=True)
         except discord.HTTPException:
             pass
 
