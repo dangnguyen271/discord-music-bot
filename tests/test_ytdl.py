@@ -362,3 +362,40 @@ async def test_stream_probe_error_log_omits_details(caplog):
     messages = [r.getMessage() for r in caplog.records]
     assert any("OSError" in m for m in messages)
     assert not any("SECRET" in m or "https://stream/1" in m for m in messages)
+
+
+async def test_related_many_excludes_dedupes_and_limits():
+    entries = [
+        entry("aaaaaaaaaaa"),  # the seed itself
+        entry("bbbbbbbbbbb"),
+        entry("ccccccccccc"),  # excluded
+        entry("bbbbbbbbbbb"),  # duplicate
+        entry("ddddddddddd", title="[Deleted video]"),
+        entry("eeeeeeeeeee"),
+        entry("fffffffffff"),
+        entry("ggggggggggg"),
+    ]
+    s, ex = src([{"entries": entries}])
+
+    tracks = await s.related_many("aaaaaaaaaaa", {"ccccccccccc"}, limit=3)
+
+    assert [t.video_id for t in tracks] == ["bbbbbbbbbbb", "eeeeeeeeeee", "fffffffffff"]
+    assert all(t.requester_id is None for t in tracks)
+    url, opts = ex.calls[0]
+    assert url == "https://www.youtube.com/watch?v=aaaaaaaaaaa&list=RDaaaaaaaaaaa"
+    assert opts["extract_flat"] == "in_playlist"
+    assert opts["playlist_items"] == "2:30"
+
+
+async def test_related_many_defaults_to_ten():
+    ids = [chr(ord("b") + i) * 11 for i in range(12)]
+    s, _ = src([{"entries": [entry(i) for i in ids]}])
+
+    tracks = await s.related_many("aaaaaaaaaaa", set())
+
+    assert [t.video_id for t in tracks] == ids[:10]
+
+
+async def test_related_many_empty_on_error():
+    s, _ = src([ExtractionError("x")])
+    assert await s.related_many("aaaaaaaaaaa", set()) == []

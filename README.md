@@ -1,6 +1,6 @@
 # musicbot
 
-A personal Discord music bot for a few friends' servers. Plays YouTube, YouTube Music, Spotify (track/album/playlist, resolved to YouTube), SoundCloud and direct audio URLs, with a queue, a now-playing control panel, per-server volume and autoplay, and shared saved playlists.
+A personal Discord music bot for a few friends' servers. Plays YouTube, YouTube Music, Spotify (track/album/playlist, resolved to YouTube), SoundCloud and direct audio URLs, with a queue, a now-playing control panel with "Suggested next" picks, per-server volume and autoplay, and shared saved playlists.
 
 ## Setup
 
@@ -51,7 +51,7 @@ journalctl --user -u musicbot -f                    # follow logs
 | `/queue [page]` | Show the queue |
 | `/skip`, `/pause`, `/resume` | Playback control |
 | `/stop` | Clear the queue and leave the voice channel |
-| `/nowplaying` | Post the control panel (pause, skip, stop, loop, shuffle buttons) |
+| `/nowplaying` | Post the control panel (pause, skip, stop, loop, shuffle buttons, "Suggested next" dropdown) |
 | `/volume <0-150>` | Set the volume (remembered per server) |
 | `/seek <position>` | Jump to `1:23`, `83` or `1:02:03` |
 | `/loop <off\|track\|queue>` | Loop mode |
@@ -82,8 +82,9 @@ The bot leaves after 1 minute alone in a channel, or after 10 minutes idle or pa
 - `player.py`: per-guild playback state machine over the voice client
 - `policy.py`: voice guard and idle/alone timeout rules
 - `storage.py`: SQLite for settings and saved playlists
-- `panel.py`: now-playing embed, buttons, progress bar
-- `cogs/music.py`: playback slash commands
+- `panel.py`: now-playing embed, buttons, suggestions dropdown, progress bar
+- `cogs/music.py`: playback slash commands and panel controls
+- `cogs/panel_manager.py`: posting/editing the panel and fetching its suggestions
 - `cogs/playlists.py`: `/playlist` command group
 - `deploy/`: systemd units, install, update and bgutil scripts
 - `docs/`: `SPEC.md` and `MANUAL_TEST.md`

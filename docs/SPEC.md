@@ -97,7 +97,15 @@ Replies: success messages **public** ("Added **X** (3:45) — position 4"); erro
   (updated on track change and on button press; not live-ticking), loop mode, autoplay, volume, queue length.
 - Buttons: ⏯ pause/resume, ⏭ skip, ⏹ stop, 🔁 cycle loop (off→track→queue), 🔀 shuffle.
   Buttons follow the same voice-channel permission rule (ephemeral refusal otherwise).
-- On stop/disconnect the panel's buttons are disabled.
+- "Suggested next…" dropdown under the buttons: up to 10 tracks from the current track's YouTube Mix
+  (flat, entries 2–30), excluding tracks already queued, the current track and the played history
+  (last 50). Fetched in the background after each track starts (the panel shows up without it first);
+  omitted when the track isn't a YouTube video or nothing is found. Option: "Title — Uploader"
+  (≤100 chars), duration as description. Picking one appends it to the **end** of the queue
+  (requester = picker; reply "Added **Title** (m:ss) — position N") and removes it from the dropdown.
+  Same voice-channel rule as the buttons; a pick that is no longer offered (e.g. after a restart or
+  a track change) gets an ephemeral "That suggestion has expired."
+- On stop/disconnect the panel's buttons are disabled and the dropdown is removed.
 
 ## 8. Autoplay
 

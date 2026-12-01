@@ -71,6 +71,8 @@ class GuildPlayer:
         self.history: deque[str] = deque(maxlen=HISTORY_SIZE)
         self.text_channel_id: int | None = None
         self.panel_message_id: int | None = None
+        # "Suggested next" picks for the current track; filled by the music cog.
+        self.suggestions: list[Track] = []
 
         self._ytdl = ytdl
         self._storage = storage
@@ -361,6 +363,7 @@ class GuildPlayer:
         if resume_at is not None:
             return True
         self._resumes = 0
+        self.suggestions = []
         if stream.track.video_id is not None:
             self.history.append(stream.track.video_id)
         await self._emit("track_start", stream.track)
@@ -391,6 +394,7 @@ class GuildPlayer:
         if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
         self.queue.clear()
+        self.suggestions = []
         self._source = None
         self._stream = None
         self._skip_requested = False

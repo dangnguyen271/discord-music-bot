@@ -37,6 +37,7 @@ Run in a private test server first, then once in the real server. Join a voice c
 - [ ] Loop (cycles modes)
 - [ ] Shuffle
 - [ ] Buttons still work after a bot restart (persistent view)
+- [ ] "Suggested next…" dropdown appears a few seconds after a YouTube track starts (up to 10, none already queued or recently played); picking one replies "Added … — position N", adds it to the end of `/queue` and drops it from the dropdown; after a restart, picking from an old panel says "That suggestion has expired."
 
 ## Voice behaviour
 - [ ] Busy in another voice channel: a second user asking from a different channel is refused

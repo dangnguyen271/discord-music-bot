@@ -44,7 +44,7 @@ class MusicBot(commands.Bot):
 
         await self.load_extension("musicbot.cogs.music")
         await self.load_extension("musicbot.cogs.playlists")
-        self.add_view(PanelView(self.get_cog("Music")))
+        self.add_view(PanelView.persistent(self.get_cog("Music")))
 
         if self.settings.dev_guild_id is not None:
             guild = discord.Object(id=self.settings.dev_guild_id)

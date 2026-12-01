@@ -905,3 +905,23 @@ def test_default_audio_factory_headers_without_offset(ffmpeg):
     args = shlex.split(ffmpeg[-1].before_options)
     assert "-ss" not in args
     assert args[-2:] == ["-headers", "Cookie: a=b; c='d'\r\n"]
+
+
+async def test_suggestions_cleared_when_a_new_track_starts(h):
+    await h.play(yt("a", duration=200), yt("b"))
+    assert h.player.suggestions == []
+    h.player.suggestions = [yt("x")]
+    h.end_early(30)  # resuming the same track keeps its suggestions
+    await settle()
+    assert [t.title for t in h.player.suggestions] == ["x"]
+    h.finish()
+    await settle()
+    assert h.player.queue.current.title == "b"
+    assert h.player.suggestions == []
+
+
+async def test_stop_clears_suggestions(h):
+    await h.play(yt("a"))
+    h.player.suggestions = [yt("x")]
+    await h.player.stop()
+    assert h.player.suggestions == []

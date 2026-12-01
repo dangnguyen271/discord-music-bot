@@ -286,19 +286,30 @@ class YtdlSource:
         return new
 
     async def related(self, video_id: str, exclude: set[str]) -> Track | None:
+        tracks = await self._mix(video_id, exclude, limit=1, playlist_items="2:11")
+        return tracks[0] if tracks else None
+
+    async def related_many(self, video_id: str, exclude: set[str], limit: int = 10) -> list[Track]:
+        """Up to `limit` tracks from the video's YouTube Mix, skipping `exclude` and the seed."""
+        return await self._mix(video_id, exclude, limit=limit, playlist_items="2:30")
+
+    async def _mix(self, video_id: str, exclude: set[str], *, limit: int, playlist_items: str) -> list[Track]:
         url = f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}"
-        opts = self._opts(extract_flat="in_playlist", playlist_items="2:11")
+        opts = self._opts(extract_flat="in_playlist", playlist_items=playlist_items)
         try:
             info = await self._extract(url, opts)
         except ExtractionError as e:
             log.warning("Related lookup failed for %s: %s", video_id, e)
-            return None
+            return []
+        seen = set(exclude) | {video_id}
+        tracks: list[Track] = []
         for entry in info.get("entries") or []:
-            if not entry or entry.get("id") in exclude or entry.get("id") == video_id:
-                continue
-            if not _is_available(entry):
+            if len(tracks) >= limit:
+                break
+            if not entry or entry.get("id") in seen or not _is_available(entry):
                 continue
             track = _track_from_info(entry, "youtube")
             if track is not None:
-                return track
-        return None
+                seen.add(entry.get("id"))
+                tracks.append(track)
+        return tracks

@@ -1,10 +1,11 @@
-"""Music slash commands, the now-playing panel lifecycle, and idle disconnects."""
+"""Music slash commands, now-playing panel controls, and idle disconnects."""
 
 from __future__ import annotations
 
 import logging
 import math
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 import discord
@@ -13,8 +14,9 @@ from discord.ext import commands, tasks
 from discord.utils import escape_markdown
 
 from musicbot.classify import InputKind, classify
+from musicbot.cogs.panel_manager import PanelManager
 from musicbot.models import LoopMode, Track
-from musicbot.panel import PanelState, PanelView, build_panel_embed, search_choices
+from musicbot.panel import search_choices
 from musicbot.player import VOICE_LOST_MESSAGE, GuildPlayer, PlayerEvent
 from musicbot.policy import IdleTracker, VoiceDecision, decide_voice, format_duration, parse_timestamp
 from musicbot.resolver import ResolveError
@@ -25,7 +27,6 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 PAGE_SIZE = 10
-QUEUE_END_FOOTER = "Queue finished — /play to add more"
 _NEXT_LOOP = {LoopMode.OFF: LoopMode.TRACK, LoopMode.TRACK: LoopMode.QUEUE, LoopMode.QUEUE: LoopMode.OFF}
 VoiceChannel = discord.VoiceChannel | discord.StageChannel
 
@@ -61,13 +62,14 @@ class MusicCog(commands.Cog, name="Music"):
     def __init__(self, bot: MusicBot) -> None:
         self.bot = bot
         self._idle: dict[int, IdleTracker] = {}
-        self._panel_embeds: dict[int, discord.Embed] = {}
+        self.panel = PanelManager(bot, self)
 
     async def cog_load(self) -> None:
         self.idle_check.start()
 
     async def cog_unload(self) -> None:
         self.idle_check.cancel()
+        self.panel.close()
 
     # --- helpers -------------------------------------------------------------
 
@@ -152,61 +154,28 @@ class MusicCog(commands.Cog, name="Music"):
             return player
         return await self.ensure_voice(interaction, wants_join=False)
 
-    def _panel_state(self, player: GuildPlayer) -> PanelState | None:
-        track = player.queue.current
-        if track is None:
-            return None
-        settings = self.bot.storage.get_settings(player.guild_id)
-        return PanelState(
-            track=track,
-            position=player.position,
-            paused=player.is_paused,
-            loop=player.queue.loop,
-            autoplay=settings.autoplay,
-            volume=settings.volume,
-            queue_len=len(player.queue),
-            requester_mention="Autoplay" if track.requester_id is None else f"<@{track.requester_id}>",
-        )
+    # --- panel controls ------------------------------------------------------
 
-    def _panel_embed(self, player: GuildPlayer) -> discord.Embed | None:
-        state = self._panel_state(player)
-        if state is None:
-            return None
-        embed = build_panel_embed(state)
-        self._panel_embeds[player.guild_id] = embed
-        return embed
-
-    def _channel(self, player: GuildPlayer) -> discord.PartialMessageable:
-        return self.bot.get_partial_messageable(player.text_channel_id, guild_id=player.guild_id)
-
-    async def _show_panel(self, player: GuildPlayer) -> None:
-        """Edit the panel in place, re-posting it if it is gone."""
-        embed = self._panel_embed(player)
-        if embed is None or player.text_channel_id is None:
+    async def on_suggestion(self, interaction: discord.Interaction, video_id: str) -> None:
+        """A pick from the "Suggested next" dropdown: append it to the end of the queue."""
+        player = await self.ensure_voice(interaction, wants_join=False)
+        if player is None:
             return
-        channel = self._channel(player)
-        if player.panel_message_id is not None:
-            try:
-                await channel.get_partial_message(player.panel_message_id).edit(embed=embed, view=PanelView(self))
-                return
-            except (discord.NotFound, discord.Forbidden):
-                player.panel_message_id = None
-        try:
-            message = await channel.send(embed=embed, view=PanelView(self))
-        except (discord.NotFound, discord.Forbidden) as e:
-            log.warning("Can't post the panel in channel %s (guild %s): %s", player.text_channel_id, player.guild_id, e)
-            player.text_channel_id = None  # stop retrying until the next /play sets a channel
+        picked = next((t for t in player.suggestions if t.video_id == video_id), None)
+        if picked is None:
+            await self.send(interaction, "That suggestion has expired.", ephemeral=True)
             return
-        player.panel_message_id = message.id
-
-    async def _edit_panel(self, player: GuildPlayer, channel_id: int | None, message_id: int | None, **fields) -> None:
-        if channel_id is None or message_id is None:
+        track = replace(picked, requester_id=interaction.user.id)
+        starts_now = player.queue.current is None and len(player.queue) == 0
+        if not await player.enqueue([track]):
+            await self.send(interaction, f"Queue is full ({player.queue.max_size} tracks).", ephemeral=True)
             return
-        channel = self.bot.get_partial_messageable(channel_id, guild_id=player.guild_id)
-        try:
-            await channel.get_partial_message(message_id).edit(**fields)
-        except discord.HTTPException as e:
-            log.debug("Could not edit panel %s in guild %s: %s", message_id, player.guild_id, e)
+        player.suggestions = [t for t in player.suggestions if t is not picked]
+        if starts_now:
+            await self.send(interaction, f"Now playing {track_label(track)}")
+        else:
+            await self.send(interaction, f"Added {track_label(track)} — position {len(player.queue)}")
+        await self.panel.show(player)
 
     # --- player events -------------------------------------------------------
 
@@ -219,7 +188,8 @@ class MusicCog(commands.Cog, name="Music"):
     async def _handle_event(self, event: PlayerEvent) -> None:
         player = self.bot.players.get(event.guild_id)
         if event.kind == "track_start":
-            await self._show_panel(player)
+            await self.panel.show(player)
+            self.panel.schedule_suggestions(player, event.track)
         elif event.kind == "track_error":
             if player.text_channel_id is None:
                 return
@@ -228,27 +198,19 @@ class MusicCog(commands.Cog, name="Music"):
             else:
                 title = escape_markdown(event.track.title) if event.track else "that track"
                 text = f"Couldn't play **{title}**, skipping"
-            await self._channel(player).send(text)
+            await self.panel.channel(player).send(text)
         elif event.kind == "queue_end":
-            embed = self._panel_embeds.get(player.guild_id)
-            if embed is not None:
-                embed = embed.copy().set_footer(text=QUEUE_END_FOOTER)
-                await self._edit_panel(player, player.text_channel_id, player.panel_message_id, embed=embed)
+            await self.panel.show_queue_end(player)
         elif event.kind == "disconnected":
             self._idle.pop(player.guild_id, None)
-            self._panel_embeds.pop(player.guild_id, None)
-            await self._edit_panel(
-                player, player.text_channel_id, player.panel_message_id, view=PanelView(self, disabled=True)
-            )
-
-    # --- panel buttons -------------------------------------------------------
+            await self.panel.retire(player)
 
     async def on_panel_button(self, interaction: discord.Interaction, action: str) -> None:
         player = await self.ensure_voice(interaction, wants_join=False)
         if player is None:
             return
         if action == "stop":
-            await interaction.response.edit_message(view=PanelView(self, disabled=True))
+            await interaction.response.edit_message(view=self.panel.view(player, disabled=True))
             await player.stop()
             return
         if action == "skip":
@@ -264,11 +226,11 @@ class MusicCog(commands.Cog, name="Music"):
             player.queue.loop = _NEXT_LOOP[player.queue.loop]
         elif action == "shuffle":
             player.queue.shuffle()
-        embed = self._panel_embed(player)
+        embed = self.panel.embed(player)
         if embed is None:
             await interaction.response.defer()
         else:
-            await interaction.response.edit_message(embed=embed, view=PanelView(self))
+            await interaction.response.edit_message(embed=embed, view=self.panel.view(player))
 
     # --- commands ------------------------------------------------------------
 
@@ -407,16 +369,16 @@ class MusicCog(commands.Cog, name="Music"):
     @app_commands.command(name="nowplaying", description="Show the now-playing panel here")
     async def nowplaying(self, interaction: discord.Interaction) -> None:
         player = self.bot.players.get(interaction.guild_id)
-        embed = self._panel_embed(player)
+        embed = self.panel.embed(player)
         if embed is None:
             await self.send(interaction, "Nothing is playing.", ephemeral=True)
             return
         old_channel, old_message = player.text_channel_id, player.panel_message_id
-        await interaction.response.send_message(embed=embed, view=PanelView(self))
+        await interaction.response.send_message(embed=embed, view=self.panel.view(player))
         message = await interaction.original_response()
         player.text_channel_id, player.panel_message_id = interaction.channel_id, message.id
         if old_message is not None and old_message != message.id:
-            await self._edit_panel(player, old_channel, old_message, view=PanelView(self, disabled=True))
+            await self.panel.edit(player, old_channel, old_message, view=self.panel.view(player, disabled=True))
 
     @app_commands.command(name="volume", description="Set the volume (0–150%)")
     async def volume(self, interaction: discord.Interaction, level: app_commands.Range[int, 0, 150]) -> None:

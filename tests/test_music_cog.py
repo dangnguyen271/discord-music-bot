@@ -1,7 +1,11 @@
+from types import SimpleNamespace
+
 import pytest
 
-from musicbot.cogs.music import voice_refusal
+from musicbot.cogs.music import MusicCog, voice_refusal
+from musicbot.models import Track
 from musicbot.policy import VoiceDecision
+from musicbot.queue import TrackQueue
 
 
 @pytest.mark.parametrize(
@@ -20,3 +24,87 @@ def test_voice_refusal_wording(decision, bot_channel, expected):
 @pytest.mark.parametrize("decision", [VoiceDecision.JOIN, VoiceDecision.OK, VoiceDecision.MOVE])
 def test_voice_refusal_none_for_allowed_decisions(decision):
     assert voice_refusal(decision, "<#42>") is None
+
+
+class FakeResponse:
+    def __init__(self):
+        self.sent: list[tuple[str, bool]] = []
+
+    def is_done(self):
+        return bool(self.sent)
+
+    async def send_message(self, content, *, ephemeral=False):
+        self.sent.append((content, ephemeral))
+
+
+class FakePlayer:
+    def __init__(self, suggestions, room=500):
+        self.queue = TrackQueue(max_size=room)
+        self.queue.current = Track(title="Now", url="https://www.youtube.com/watch?v=nnnnnnnnnnn")
+        self.suggestions = suggestions
+        self.enqueued: list[Track] = []
+
+    async def enqueue(self, tracks, *, front=False):
+        assert not front
+        self.enqueued += tracks
+        return self.queue.add(tracks)
+
+
+def _suggestion(vid: str) -> Track:
+    return Track(title=f"Song {vid}", url=f"https://www.youtube.com/watch?v={vid * 11}", duration=65)
+
+
+@pytest.fixture
+def cog(monkeypatch):
+    cog = MusicCog(SimpleNamespace())
+    cog.shown = []
+
+    async def show(player):
+        cog.shown.append([t.title for t in player.suggestions])
+
+    monkeypatch.setattr(cog.panel, "show", show)
+    return cog
+
+
+def _pick(cog, player, monkeypatch):
+    async def ensure_voice(interaction, wants_join):
+        assert wants_join is False
+        return player
+
+    monkeypatch.setattr(cog, "ensure_voice", ensure_voice)
+    return SimpleNamespace(response=FakeResponse(), user=SimpleNamespace(id=7))
+
+
+async def test_suggestion_pick_appends_to_end_and_refreshes_panel(cog, monkeypatch):
+    player = FakePlayer([_suggestion("a"), _suggestion("b")])
+    player.queue.add([_suggestion("q")])
+    interaction = _pick(cog, player, monkeypatch)
+
+    await cog.on_suggestion(interaction, "b" * 11)
+
+    assert [t.title for t in player.queue.upcoming] == ["Song q", "Song b"]
+    assert player.enqueued[0].requester_id == 7
+    assert interaction.response.sent == [("Added **Song b** (1:05) — position 2", False)]
+    assert [t.title for t in player.suggestions] == ["Song a"]
+    assert cog.shown == [["Song a"]]
+
+
+async def test_suggestion_pick_unknown_value_has_expired(cog, monkeypatch):
+    player = FakePlayer([_suggestion("a")])
+    interaction = _pick(cog, player, monkeypatch)
+
+    await cog.on_suggestion(interaction, "z" * 11)
+
+    assert interaction.response.sent == [("That suggestion has expired.", True)]
+    assert player.enqueued == []
+
+
+async def test_suggestion_pick_queue_full(cog, monkeypatch):
+    player = FakePlayer([_suggestion("a")], room=0)
+    interaction = _pick(cog, player, monkeypatch)
+
+    await cog.on_suggestion(interaction, "a" * 11)
+
+    assert interaction.response.sent == [("Queue is full (0 tracks).", True)]
+    assert [t.title for t in player.suggestions] == ["Song a"]
+    assert cog.shown == []

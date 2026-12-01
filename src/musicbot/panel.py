@@ -1,7 +1,8 @@
-"""Now-playing panel: embed, persistent button view, and search autocomplete choices."""
+"""Now-playing panel: embed, persistent controls view, suggestions dropdown, search choices."""
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -15,6 +16,8 @@ if TYPE_CHECKING:
     from musicbot.cogs.music import MusicCog
 
 CHOICE_MAX = 100
+MAX_SUGGESTIONS = 10
+SUGGEST_ID = "np:suggest"
 
 
 @dataclass
@@ -79,14 +82,58 @@ def search_choices(tracks: list[Track]) -> list[app_commands.Choice[str]]:
     return choices
 
 
-class PanelView(discord.ui.View):
-    """Persistent controls; every button delegates to MusicCog.on_panel_button."""
+def suggestion_options(tracks: list[Track]) -> list[discord.SelectOption]:
+    options = []
+    for t in tracks:
+        if t.video_id is None:
+            continue
+        label = f"{t.title} — {t.uploader}" if t.uploader else t.title
+        description = format_duration(t.duration) if t.duration is not None else None
+        options.append(discord.SelectOption(label=_truncate(label), value=t.video_id, description=description))
+        if len(options) == MAX_SUGGESTIONS:
+            break
+    return options
 
-    def __init__(self, cog: MusicCog | None, disabled: bool = False) -> None:
+
+def suggestion_exclude(history: Iterable[str], upcoming: Iterable[Track], current: Track | None) -> set[str]:
+    """Video ids not worth suggesting: recently played, already queued, or playing now."""
+    tracks = [*upcoming, current] if current is not None else list(upcoming)
+    return set(history) | {t.video_id for t in tracks if t.video_id is not None}
+
+
+class SuggestSelect(discord.ui.Select):
+    def __init__(self, options: list[discord.SelectOption]) -> None:
+        super().__init__(
+            custom_id=SUGGEST_ID,
+            placeholder="Suggested next…",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=1,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self.view.cog.on_suggestion(interaction, self.values[0])
+
+
+class PanelView(discord.ui.View):
+    """Persistent controls: buttons delegate to MusicCog.on_panel_button, the dropdown to on_suggestion."""
+
+    def __init__(self, cog: MusicCog | None, disabled: bool = False, suggestions: list[Track] | None = None) -> None:
         super().__init__(timeout=None)
         self.cog = cog
         for item in self.children:
             item.disabled = disabled
+        options = suggestion_options(suggestions or []) if not disabled else []
+        if options:
+            self.add_item(SuggestSelect(options))
+
+    @classmethod
+    def persistent(cls, cog: MusicCog | None) -> PanelView:
+        """The view registered at startup, so panels posted before a restart still route every control."""
+        view = cls(cog)
+        view.add_item(SuggestSelect([]))  # never sent; values come from the interaction
+        return view
 
     async def _dispatch(self, interaction: discord.Interaction, action: str) -> None:
         await self.cog.on_panel_button(interaction, action)
