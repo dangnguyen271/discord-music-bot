@@ -28,6 +28,13 @@ def test_default_settings_and_persistence(tmp_path):
     s2.close()
 
 
+def test_stored_volume_above_100_is_clamped(db):
+    db.set_volume(1, 150)  # saved before the cap was lowered to 100
+    assert db.get_settings(1).volume == 100
+    db.set_volume(1, 100)
+    assert db.get_settings(1).volume == 100
+
+
 def test_set_one_setting_keeps_other(db):
     db.set_volume(1, 30)
     db.set_autoplay(1, True)

@@ -387,8 +387,8 @@ class MusicCog(commands.Cog, name="Music"):
         if old_message is not None and old_message != message.id:
             await self.panel.edit(player, old_channel, old_message, view=self.panel.view(player, disabled=True))
 
-    @app_commands.command(name="volume", description="Set the volume (0–150%)")
-    async def volume(self, interaction: discord.Interaction, level: app_commands.Range[int, 0, 150]) -> None:
+    @app_commands.command(name="volume", description="Set the volume (0–100%)")
+    async def volume(self, interaction: discord.Interaction, level: app_commands.Range[int, 0, 100]) -> None:
         if (player := await self._settings_guard(interaction)) is None:
             return
         try:

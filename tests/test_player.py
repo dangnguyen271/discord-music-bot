@@ -8,6 +8,8 @@ from discord.errors import FFmpegProcessError
 
 from musicbot.models import LoopMode, StreamInfo, Track
 from musicbot.player import (
+    ENCODER_SETTINGS,
+    MAX_VOLUME,
     VOICE_LOST_MESSAGE,
     GuildPlayer,
     PlayerManager,
@@ -35,17 +37,19 @@ class FakeVoice:
         self.moves = []
         self.connected = True
         self._after = None
+        self.play_kwargs: list[dict] = []  # encoder kwargs of each play() call
 
     def is_connected(self):
         return self.connected
 
-    def play(self, source, *, after=None):
+    def play(self, source, *, after=None, **kwargs):
         if not self.connected:
             raise discord.ClientException("Not connected to voice.")
         assert self.source is None, "already playing"
         self.source = source
         self.paused = False
         self._after = after
+        self.play_kwargs.append(kwargs)
 
     def is_playing(self):
         return self.source is not None and not self.paused
@@ -105,6 +109,7 @@ class FakeYtdl:
         self.on_stream = None  # optional hook run during resolution
         self.blocked: dict[str, asyncio.Event] = {}  # titles whose resolution waits
         self.refreshed: dict[str, Track] = {}  # title -> track the stream resolves to
+        self.codecs: dict[str, str] = {}  # title -> audio codec of its stream
 
     def block(self, title: str) -> asyncio.Event:
         self.blocked[title] = asyncio.Event()
@@ -119,7 +124,10 @@ class FakeYtdl:
             await self.blocked.pop(track.title).wait()
         if track.title in self.failing:
             raise ExtractionError(f"boom {track.title}")
-        return StreamInfo(f"https://cdn.example/{track.title}", {}, self.refreshed.get(track.title, track))
+        return StreamInfo(
+            f"https://cdn.example/{track.title}", {}, self.refreshed.get(track.title, track),
+            codec=self.codecs.get(track.title),
+        )
 
     async def related(self, video_id, exclude):
         self.related_calls.append((video_id, set(exclude)))
@@ -401,10 +409,112 @@ async def test_volume_applies_and_persists(h):
     await settle()
     assert h.factory.calls[-1] == ("b", 0, 50)
     with pytest.raises(ValueError):
-        h.player.set_volume(151)
+        h.player.set_volume(101)
     with pytest.raises(ValueError):
         h.player.set_volume(-1)
     assert h.storage.get_settings(GUILD).volume == 50
+
+
+def test_volume_capped_at_100():
+    assert MAX_VOLUME == 100
+
+
+async def test_play_uses_music_encoder_settings(h):
+    await h.play(yt("a"))
+    assert h.voice.play_kwargs == [ENCODER_SETTINGS]
+    assert ENCODER_SETTINGS == {
+        "application": "audio",
+        "bitrate": 128,
+        "fec": True,
+        "expected_packet_loss": 0.02,
+        "bandwidth": "full",
+        "signal_type": "music",
+    }
+    await h.player.seek(30)
+    assert h.voice.play_kwargs == [ENCODER_SETTINGS, ENCODER_SETTINGS]
+
+
+async def test_volume_crossing_passthrough_boundary_restarts_from_position(h):
+    h.ytdl.codecs["a"] = "opus"
+    await h.play(yt("a", duration=200))
+    first = h.voice.source
+    h.clock.now += 40
+    h.player.set_volume(90)  # 100 -> 90: opus passthrough -> PCM
+    assert h.factory.calls == [("a", 0, 100), ("a", 40, 90)]
+    assert h.voice.source is h.factory.sources[-1] and h.voice.source is not first
+    assert h.player.position == 40
+    assert h.storage.get_settings(GUILD).volume == 90
+    h.clock.now += 10
+    h.player.set_volume(100)  # 90 -> 100: PCM -> opus passthrough
+    assert h.factory.calls[-1] == ("a", 50, 100)
+    assert h.player.position == 50
+    await settle()
+    assert h.ytdl.stream_calls == ["a"]  # the stream URL is reused, not re-resolved
+    assert h.kinds == ["track_start"]
+    assert h.player.queue.current.title == "a"
+
+
+async def test_volume_change_between_non_100_values_adjusts_live(h):
+    h.ytdl.codecs["a"] = "opus"
+    h.storage.set_volume(GUILD, 90)
+    await h.play(yt("a"))
+    source = h.voice.source
+    h.player.set_volume(80)
+    assert h.voice.source is source
+    assert source.volume == 0.8
+    assert len(h.factory.calls) == 1
+
+
+async def test_volume_change_on_non_opus_stream_adjusts_live(h):
+    h.ytdl.codecs["a"] = "mp4a.40.2"
+    await h.play(yt("a"))
+    source = h.voice.source
+    h.player.set_volume(90)  # never passthrough, so no restart needed
+    assert h.voice.source is source
+    assert source.volume == 0.9
+    assert len(h.factory.calls) == 1
+
+
+async def test_volume_restart_keeps_pause(h):
+    h.ytdl.codecs["a"] = "opus"
+    await h.play(yt("a", duration=200))
+    h.clock.now += 40
+    h.player.pause()
+    h.clock.now += 100  # paused time doesn't count
+    h.player.set_volume(90)
+    assert h.factory.calls[-1] == ("a", 40, 90)
+    assert h.player.is_paused
+    assert h.player.position == 40
+    h.clock.now += 5
+    assert h.player.position == 40
+    h.player.resume()
+    h.clock.now += 5
+    assert h.player.position == 45
+
+
+async def test_volume_restarted_source_end_handled_once(h):
+    h.ytdl.codecs["a"] = "opus"
+    await h.play(yt("a", duration=200), yt("b"))
+    h.clock.now += 40
+    h.player.set_volume(90)
+    await settle()  # the replaced source's `after` is ignored
+    assert h.player.queue.current.title == "a"
+    h.finish()
+    await settle()
+    assert h.player.queue.current.title == "b"
+    assert h.kinds == ["track_start", "track_start"]
+
+
+async def test_volume_restart_from_premature_end_detection_still_resumes(h):
+    h.ytdl.codecs["a"] = "opus"
+    await h.play(yt("a", duration=200), yt("b"))
+    h.clock.now += 40
+    h.player.set_volume(90)
+    h.end_early(60)
+    await settle()
+    assert h.ytdl.stream_calls == ["a", "a"]
+    assert h.factory.calls[-1] == ("a", 60, 90)
+    assert h.kinds == ["track_start"]
 
 
 async def test_stop_clears_and_emits_disconnected(h):
@@ -708,6 +818,25 @@ async def test_premature_end_with_ffmpeg_process_error_resumes(h):
     assert h.kinds == ["track_start"]
 
 
+async def test_ffmpeg_process_error_at_natural_end_advances_quietly(h):
+    # The unwrapped FFmpegOpusAudio (passthrough) surfaces ffmpeg's exit code;
+    # like the PCM path, a failed ffmpeg at the end just moves on.
+    await h.play(yt("a", duration=200), yt("b"))
+    h.finish(FFmpegProcessError("FFmpeg exited with code 1"))
+    await settle()
+    assert h.kinds == ["track_start", "track_start"]
+    assert h.player.queue.current.title == "b"
+
+
+async def test_ffmpeg_process_error_at_end_keeps_loop_track(h):
+    await h.play(yt("a", duration=200))
+    h.player.queue.loop = LoopMode.TRACK
+    h.finish(FFmpegProcessError("FFmpeg exited with code 1"))
+    await settle()
+    assert h.ytdl.stream_calls == ["a", "a"]
+    assert h.kinds == ["track_start", "track_start"]
+
+
 async def test_resume_budget_resets_after_30s_of_good_playback(h):
     await h.play(yt("a", duration=1000), yt("b"))
     for at in (30, 70, 110, 150):  # each failure comes 40s after the previous resume
@@ -891,6 +1020,23 @@ class RecordingFFmpeg(discord.AudioSource):
         return b""
 
 
+class RecordingFFmpegOpus(discord.AudioSource):
+    instances: list["RecordingFFmpegOpus"] = []
+
+    def __init__(self, source, *, before_options=None, options=None, codec=None):
+        self.source = source
+        self.before_options = before_options
+        self.options = options
+        self.codec = codec
+        RecordingFFmpegOpus.instances.append(self)
+
+    def read(self):
+        return b""
+
+    def is_opus(self):
+        return True
+
+
 @pytest.fixture
 def ffmpeg(monkeypatch):
     RecordingFFmpeg.instances = []
@@ -898,8 +1044,15 @@ def ffmpeg(monkeypatch):
     return RecordingFFmpeg.instances
 
 
-def stream_info(headers):
-    return StreamInfo("https://cdn.example/a.webm", headers, yt("a"))
+@pytest.fixture
+def ffmpeg_opus(monkeypatch):
+    RecordingFFmpegOpus.instances = []
+    monkeypatch.setattr(discord, "FFmpegOpusAudio", RecordingFFmpegOpus)
+    return RecordingFFmpegOpus.instances
+
+
+def stream_info(headers, codec=None):
+    return StreamInfo("https://cdn.example/a.webm", headers, yt("a"), codec=codec)
 
 
 def test_default_audio_factory_without_offset_or_headers(ffmpeg):
@@ -915,8 +1068,8 @@ def test_default_audio_factory_without_offset_or_headers(ffmpeg):
 
 def test_default_audio_factory_with_offset_and_headers(ffmpeg):
     headers = {"User-Agent": "Mozilla/5.0 (X11; Linux)", "Referer": "https://x.example/"}
-    audio = default_audio_factory(stream_info(headers), 90, 150)
-    assert audio.volume == 1.5
+    audio = default_audio_factory(stream_info(headers), 90, 70)
+    assert audio.volume == 0.7
     rec = ffmpeg[-1]
     assert rec.options == "-vn"
     args = shlex.split(rec.before_options)
@@ -935,6 +1088,39 @@ def test_default_audio_factory_headers_without_offset(ffmpeg):
     args = shlex.split(ffmpeg[-1].before_options)
     assert "-ss" not in args
     assert args[-2:] == ["-headers", "Cookie: a=b; c='d'\r\n"]
+
+
+def test_default_audio_factory_passes_opus_through_at_100(ffmpeg, ffmpeg_opus):
+    audio = default_audio_factory(stream_info({}, codec="opus"), 0, 100)
+    assert ffmpeg == []
+    [rec] = ffmpeg_opus
+    assert audio is rec
+    assert rec.codec == "copy"
+    assert rec.source == "https://cdn.example/a.webm"
+    assert rec.options == "-vn"
+
+
+@pytest.mark.parametrize(
+    "codec,volume",
+    [("opus", 90), ("opus", 0), ("mp4a.40.2", 100), (None, 100), ("none", 100)],
+)
+def test_default_audio_factory_reencodes_unless_opus_at_100(ffmpeg, ffmpeg_opus, codec, volume):
+    audio = default_audio_factory(stream_info({}, codec=codec), 0, volume)
+    assert ffmpeg_opus == []
+    assert isinstance(audio, discord.PCMVolumeTransformer)
+    assert audio.original is ffmpeg[-1]
+    assert audio.volume == volume / 100
+
+
+def test_default_audio_factory_same_before_options_in_both_paths(ffmpeg, ffmpeg_opus):
+    headers = {"User-Agent": "UA", "Cookie": "a=b"}
+    default_audio_factory(stream_info(headers, codec="opus"), 42, 100)
+    default_audio_factory(stream_info(headers, codec="opus"), 42, 90)
+    assert ffmpeg_opus[-1].before_options == ffmpeg[-1].before_options
+    assert ffmpeg_opus[-1].options == ffmpeg[-1].options == "-vn"
+    args = shlex.split(ffmpeg_opus[-1].before_options)
+    assert args[args.index("-ss") + 1] == "42"
+    assert args[args.index("-headers") + 1] == "User-Agent: UA\r\nCookie: a=b\r\n"
 
 
 async def test_suggestions_cleared_when_a_new_track_starts(h):

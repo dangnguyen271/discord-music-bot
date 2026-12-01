@@ -8,6 +8,7 @@ from pathlib import Path
 from musicbot.models import Track
 
 MAX_NAME_LEN = 50
+MAX_VOLUME = 100  # percent; volumes stored before the cap was lowered are clamped
 MAX_TRACKS = 500
 
 _SCHEMA = """
@@ -126,7 +127,7 @@ class Storage:
         ).fetchone()
         if row is None:
             return GuildSettings()
-        return GuildSettings(autoplay=bool(row[0]), volume=row[1])
+        return GuildSettings(autoplay=bool(row[0]), volume=min(row[1], MAX_VOLUME))
 
     def set_autoplay(self, guild_id: int, enabled: bool) -> None:
         with self._conn:

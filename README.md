@@ -52,7 +52,7 @@ journalctl --user -u musicbot -f                    # follow logs
 | `/skip`, `/pause`, `/resume` | Playback control |
 | `/stop` | Clear the queue and leave the voice channel |
 | `/nowplaying` | Post the control panel (pause, skip, stop, loop, shuffle buttons, "Suggested next" dropdown) |
-| `/volume <0-150>` | Set the volume (remembered per server) |
+| `/volume <0-100>` | Set the volume (remembered per server; 100 gives the best quality) |
 | `/seek <position>` | Jump to `1:23`, `83` or `1:02:03` |
 | `/loop <off\|track\|queue>` | Loop mode |
 | `/shuffle` | Shuffle upcoming tracks |

@@ -207,6 +207,18 @@ async def test_stream_non_youtube_single_attempt():
     assert "youtube" not in ex.calls[0][1]["extractor_args"]
 
 
+async def test_stream_carries_audio_codec():
+    s, _ = src([yt_info(1, acodec="opus", format_id="251")])
+    info = await s.stream(YT_TRACK)
+    assert info.codec == "opus"
+
+
+async def test_stream_codec_none_when_unknown():
+    s, _ = src([yt_info(1)])
+    info = await s.stream(YT_TRACK)
+    assert info.codec is None
+
+
 async def test_related_skips_excluded():
     s, ex = src([{"entries": [entry("aaaaaaaaaaa"), entry("bbbbbbbbbbb"), entry("ccccccccccc")]}])
     t = await s.related("aaaaaaaaaaa", {"bbbbbbbbbbb"})

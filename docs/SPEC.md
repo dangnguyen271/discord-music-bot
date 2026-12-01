@@ -75,7 +75,7 @@ Intents: `guilds`, `voice_states`.
 | `/pause`, `/resume` | Pause / resume |
 | `/stop` | Clear queue, stop, disconnect, remove now-playing panel buttons |
 | `/nowplaying` | (Re)post the now-playing panel |
-| `/volume level:<0–150>` | Set volume %, applies immediately; remembered per guild (default 100) |
+| `/volume level:<0–100>` | Set volume %, applies immediately; remembered per guild (default 100). At 100% an Opus stream (e.g. YouTube format 251) is passed through to Discord without re-encoding; other volumes/codecs are decoded, scaled and re-encoded with music-tuned Opus settings. Changing volume across 100% restarts the current track from its position (brief blip) |
 | `/seek position:<"1:23" \| "83" \| "1:02:03">` | Seek within current track; rejected for live streams or beyond duration |
 | `/loop mode:<off\|track\|queue>` | Loop mode (resets to off when bot disconnects) |
 | `/shuffle` | Shuffle upcoming queue (not the current track) |
@@ -175,7 +175,7 @@ If the last track wasn't a YouTube video or no candidate is found, stop normally
 
 ## 17. Defaults chosen without explicit discussion (change freely)
 
-- Volume range 0–150, default 100, persisted per guild.
+- Volume range 0–100 (above 100% clipped audibly), default 100, persisted per guild; volumes stored above 100 are read as 100.
 - Paused counts as idle for the 10-minute timer.
 - Loop mode resets on disconnect.
 - Progress bar is refreshed on events, not live-ticking (avoids rate limits).

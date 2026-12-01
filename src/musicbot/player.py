@@ -14,12 +14,14 @@ from discord.errors import FFmpegProcessError
 
 from musicbot.models import StreamInfo, Track
 from musicbot.queue import TrackQueue
+from musicbot.storage import MAX_VOLUME
 from musicbot.ytdl import ExtractionError
 
 log = logging.getLogger(__name__)
 
 HISTORY_SIZE = 50
-MAX_VOLUME = 150
+# Volume (percent) at which an Opus stream is sent to Discord as-is.
+PASSTHROUGH_VOLUME = 100
 VOICE_LOST_MESSAGE = "Lost voice connection — use /play to start again"
 # A source that ends on its own more than this many seconds before the track's
 # duration died early (e.g. ffmpeg got a 403) and is resumed where it stopped.
@@ -29,6 +31,16 @@ MAX_RESUMES = 3
 RESUME_RESET_SECONDS = 30
 # A track played (excluding paused time) for at least this long counts as a play for /wrap.
 PLAY_COUNT_SECONDS = 30
+# Opus encoder settings for re-encoded (PCM) sources, tuned for music rather
+# than discord.py's voice-chat defaults (15% expected loss, auto signal type).
+ENCODER_SETTINGS = {
+    "application": "audio",
+    "bitrate": 128,
+    "fec": True,
+    "expected_packet_loss": 0.02,
+    "bandwidth": "full",
+    "signal_type": "music",
+}
 
 
 class _VoiceLost(Exception):
@@ -47,6 +59,11 @@ EventHandler = Callable[[PlayerEvent], Awaitable[None]]
 AudioFactory = Callable[[StreamInfo, int, int], discord.AudioSource]
 
 
+def is_passthrough(stream: StreamInfo, volume_pct: int) -> bool:
+    """Whether `stream` at `volume_pct` is played without decoding and re-encoding."""
+    return volume_pct == PASSTHROUGH_VOLUME and stream.codec == "opus"
+
+
 def default_audio_factory(stream: StreamInfo, start: int, volume_pct: int) -> discord.AudioSource:
     before = ["-reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 5"]
     if start > 0:
@@ -54,9 +71,13 @@ def default_audio_factory(stream: StreamInfo, start: int, volume_pct: int) -> di
     if stream.http_headers:
         headers = "".join(f"{k}: {v}\r\n" for k, v in stream.http_headers.items())
         before.append(f"-headers {shlex.quote(headers)}")
-    audio = discord.FFmpegPCMAudio(
-        stream.stream_url, before_options=" ".join(before), options="-vn"
-    )
+    before_options = " ".join(before)
+    if is_passthrough(stream, volume_pct):
+        # Remux the Opus packets as they are: no generation loss from re-encoding.
+        return discord.FFmpegOpusAudio(
+            stream.stream_url, before_options=before_options, options="-vn", codec="copy"
+        )
+    audio = discord.FFmpegPCMAudio(stream.stream_url, before_options=before_options, options="-vn")
     return discord.PCMVolumeTransformer(audio, volume=volume_pct / 100)
 
 
@@ -198,17 +219,33 @@ class GuildPlayer:
             raise ValueError("Position is outside the track")
         if not self._connected():
             raise ValueError("Not connected to voice")
-        source = self._audio_factory(self._stream, seconds, self._volume())
-        # _play bumps the generation, so the stopped source's `after` is ignored.
-        self.voice.stop()
-        self._play(source, start=seconds)
+        self._restart(seconds, self._volume())
 
     def set_volume(self, pct: int) -> None:
         if not 0 <= pct <= MAX_VOLUME:
             raise ValueError(f"Volume must be between 0 and {MAX_VOLUME}")
-        if self._source is not None and hasattr(self._source, "volume"):
-            self._source.volume = pct / 100
+        old = self._volume()
         self._storage.set_volume(self.guild_id, pct)
+        stream, track = self._stream, self.queue.current
+        if self._source is None or stream is None or track is None:
+            return
+        if is_passthrough(stream, old) != is_passthrough(stream, pct):
+            # Switching between Opus passthrough and the PCM path needs a new
+            # source; continue from where the current one is.
+            if self._connected():
+                paused = self.is_paused
+                self._restart(0 if track.is_live else self.position, pct)
+                if paused:
+                    self.pause()
+        elif hasattr(self._source, "volume"):
+            self._source.volume = pct / 100
+
+    def _restart(self, start: int, volume_pct: int) -> None:
+        """Replace the current source with a fresh one of the same stream at `start`."""
+        source = self._audio_factory(self._stream, start, volume_pct)
+        # _play bumps the generation, so the stopped source's `after` is ignored.
+        self.voice.stop()
+        self._play(source, start=start)
 
     # --- playback driving ----------------------------------------------------
 
@@ -239,7 +276,7 @@ class GuildPlayer:
         self._started_at = self._clock()
         self._paused_at = None
         self._paused_total = 0.0
-        self.voice.play(source, after=after)
+        self.voice.play(source, after=after, **ENCODER_SETTINGS)
 
     def _on_source_end(self, generation: int, error: Exception | None) -> None:
         if generation != self._generation:
@@ -252,13 +289,16 @@ class GuildPlayer:
         track = self.queue.current
         if self._resumes and position - self._resume_start >= RESUME_RESET_SECONDS:
             self._resumes = 0  # the resumed source played fine for a while
-        # With the PCMVolumeTransformer wrapper, discord.py's AudioPlayer passes
-        # after(None) because the transformer hides the FFmpeg source's
-        # `_current_error`; a dead ffmpeg may still surface as FFmpegProcessError,
-        # so treat it like a clean end for the premature-end check.
-        died_quietly = error is None or isinstance(error, FFmpegProcessError)
+        # A dead ffmpeg reaches us two ways: a PCMVolumeTransformer hides the
+        # FFmpeg source's `_current_error`, so discord.py's AudioPlayer passes
+        # after(None); the unwrapped FFmpegOpusAudio of the passthrough path
+        # exposes it, so after() gets an FFmpegProcessError. Treat both alike:
+        # resume if the track ended early, otherwise just move on.
+        if isinstance(error, FFmpegProcessError):
+            log.warning("ffmpeg failed in guild %s: %s", self.guild_id, error)
+            error = None
         self._play_listened = position
-        if died_quietly and not skipped and self._ended_early(track, position):
+        if error is None and not skipped and self._ended_early(track, position):
             self._task = asyncio.create_task(self._recover(track, position))
         else:
             self._end_play()

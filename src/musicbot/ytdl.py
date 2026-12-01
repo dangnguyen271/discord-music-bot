@@ -238,6 +238,7 @@ class YtdlSource:
                     stream_url=info["url"],
                     http_headers=headers,
                     track=self._refresh(track, info, source),
+                    codec=info.get("acodec"),
                 )
         raise ExtractionError(f"Could not get a stream for '{track.title}'")
 

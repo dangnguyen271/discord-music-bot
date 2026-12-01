@@ -48,3 +48,4 @@ class StreamInfo:
     stream_url: str
     http_headers: dict[str, str]
     track: Track
+    codec: str | None = None  # the stream's audio codec as yt-dlp reports it ("opus", ...)

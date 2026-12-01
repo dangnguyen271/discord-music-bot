@@ -21,6 +21,12 @@ def test_voice_refusal_wording(decision, bot_channel, expected):
     assert voice_refusal(decision, bot_channel) == expected
 
 
+def test_volume_command_range_is_0_to_100():
+    [level] = MusicCog.volume.parameters
+    assert (level.min_value, level.max_value) == (0, 100)
+    assert "0–100%" in MusicCog.volume.description
+
+
 @pytest.mark.parametrize("decision", [VoiceDecision.JOIN, VoiceDecision.OK, VoiceDecision.MOVE])
 def test_voice_refusal_none_for_allowed_decisions(decision):
     assert voice_refusal(decision, "<#42>") is None
