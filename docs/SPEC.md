@@ -141,7 +141,7 @@ If the last track wasn't a YouTube video or no candidate is found, stop normally
 - Docker compose runs the bot (non-root, `./data` mounted at `/app/data`, `TZ=Asia/Ho_Chi_Minh`,
   `stop_grace_period: 30s`; SIGTERM → graceful close) and bgutil, both `restart: unless-stopped`.
   `deploy/install.sh` builds, starts both and installs the update timer.
-- `systemd --user` timer `musicbot-update.timer` daily **05:00** → `deploy/update.sh`: rebuild the bot
+- `systemd --user` timer `musicbot-update.timer` daily **05:00 Asia/Ho_Chi_Minh** → `deploy/update.sh`: rebuild the bot
   image (`--pull`, upgrading only `yt-dlp`, `yt-dlp-ejs`, `bgutil-ytdlp-pot-provider`; never `davey` /
   `discord.py`, the build fails if they moved), `docker compose pull bgutil` + `up -d` (recreated only if
   its image changed), and recreate the bot **only if it is running and differs from the new image**
