@@ -63,7 +63,7 @@ Run in a private test server first, then once in the real server. Join a voice c
 - [ ] A playlist containing an unavailable/private video skips it and continues with the rest
 
 ## Operations
-- [ ] `docker kill musicbot-bot-1` (or the bot crashing): Docker restarts it within seconds
+- [ ] Crash restart: `sudo kill -9 $(docker inspect -f '{{.State.Pid}}' musicbot-bot-1)` from the host (not `docker kill`, which counts as a manual stop so `unless-stopped` will not restart it): Docker restarts it within seconds
 - [ ] `docker compose restart bot` → bot leaves voice, panel buttons disabled, and comes back online
 - [ ] Reboot: the bot comes back online by itself (Docker enabled at boot)
 - [ ] `systemctl --user list-timers` shows `musicbot-update.timer`

@@ -91,6 +91,8 @@ def test_missing_token():
 - [ ] **Step 6:** Run `uv run pytest -v`. Expected: 3 passed.
 - [ ] **Step 7:** Commit: `git add -A && git commit -m "chore: scaffold project and config"`.
 
+> **Superseded:** the deployment parts of this task (systemd service, `deploy/bgutil.sh`) were replaced by Docker compose in Task 19; see README.md and docs/SPEC.md §12.
+
 ### Task 2: Stack spike — voice + extraction smoke test (de-risks DAVE, Python 3.13, PO tokens)
 
 **Files:** Create `deploy/bgutil.sh`, `src/musicbot/__main__.py`, `src/musicbot/bot.py` (minimal; Task 11 fills it out)
@@ -391,6 +393,8 @@ def test_video_id(): assert t("a").video_id=="0000000000a"; assert Track("x", "h
   - `PlaylistError` and unknown names produce ephemeral errors.
 - [ ] **Step 2:** In the test server, save, list, show, load (including with `next`), delete, overwrite with a different case, and try a 51-char name. Expected: everything behaves as in SPEC §6 and §10.
 - [ ] **Step 3:** Run `uv run pytest -v` (no regressions), then commit: `feat: saved playlists`.
+
+> **Superseded:** the deployment parts of this task (systemd service, `deploy/bgutil.sh`) were replaced by Docker compose in Task 19; see README.md and docs/SPEC.md §12.
 
 ### Task 13: Deployment, auto-update, docs, full manual test
 

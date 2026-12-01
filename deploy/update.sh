@@ -40,8 +40,13 @@ for p in ("yt-dlp", "yt-dlp-ejs", "bgutil-ytdlp-pot-provider", "davey", "discord
     print(f"{p}=={version(p)}")
 print("python", sys.version.split()[0])
 code = hashlib.sha256()
-for f in sorted(pathlib.Path("/app").glob("src/**/*.py")) + [pathlib.Path("/app/uv.lock")]:
-    code.update(str(f).encode() + b"\0" + f.read_bytes())
+# Every file under src/ (assets included, bytecode caches excluded), the Dockerfile
+# (when present in the image) and uv.lock.
+files = [f for f in pathlib.Path("/app/src").rglob("*") if f.is_file() and "__pycache__" not in f.parts]
+files += [pathlib.Path("/app/uv.lock"), pathlib.Path("/app/Dockerfile")]
+for f in sorted(files):
+    if f.exists():
+        code.update(str(f).encode() + b"\0" + f.read_bytes())
 print("code", code.hexdigest()[:16])
 PY
 deno --version | head -1

@@ -18,13 +18,17 @@ mkdir -p data
 
 units="$HOME/.config/systemd/user"
 mkdir -p "$units"
-# The bot used to run as musicbot.service; remove it so only one instance runs.
+
+# Build first: if the build fails, nothing else has changed and any old bot keeps running.
+docker compose build --pull --build-arg "YTDLP_CACHEBUST=$(date +%F)" bot
+
+# Only now retire the old musicbot.service, so two instances never run at once.
 if [[ -f "$units/musicbot.service" ]]; then
   echo "Removing the old musicbot.service (the bot now runs in Docker)"
   systemctl --user disable --now musicbot.service || true
   rm -f "$units/musicbot.service"
+  systemctl --user daemon-reload
 fi
-docker compose build --pull --build-arg "YTDLP_CACHEBUST=$(date +%F)" bot
 docker compose up -d
 
 cp deploy/musicbot-update.service deploy/musicbot-update.timer "$units/"

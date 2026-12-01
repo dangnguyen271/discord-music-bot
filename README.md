@@ -38,14 +38,14 @@ The bot and bgutil run under Docker compose with `restart: unless-stopped`: they
 
 ```bash
 docker compose up -d             # start (or apply a changed docker-compose.yml / .env)
-docker compose up -d --build     # rebuild and start; deploy/update.sh also fetches the newest yt-dlp
+docker compose up -d --build     # rebuild and start (may reuse cached yt-dlp layers; see below)
 docker compose logs -f bot       # follow logs
 docker compose restart bot       # restart the bot (leaves voice cleanly, panels are disabled)
 docker compose stop bot          # stop it (stays stopped across reboots until `docker compose up -d`)
 docker compose ps                # status
 ```
 
-After changing the code, deploy with `deploy/update.sh` (it rebuilds with fresh yt-dlp and recreates the bot because its code changed).
+`docker compose up -d --build` may reuse cached yt-dlp layers, so it does not necessarily fetch a newer yt-dlp. After changing the code, deploy with `deploy/update.sh`: it rebuilds with fresh yt-dlp and recreates the bot because its code changed.
 
 Outside Docker, for development (needs Python 3.13 via [uv](https://docs.astral.sh/uv/), ffmpeg, deno and a bgutil provider reachable at `POT_PROVIDER_URL`, e.g. `docker run -d --name bgutil-provider -p 127.0.0.1:4416:4416 brainicism/bgutil-ytdlp-pot-provider`):
 ```bash
@@ -81,6 +81,7 @@ The bot leaves after 1 minute alone in a channel, or after 10 minutes idle or pa
 - **YouTube "Sign in to confirm you're not a bot"**: check the bgutil container is running (`docker compose ps`; start it with `docker compose up -d`), then run `deploy/update.sh` to get the latest yt-dlp.
 - **Spotify links fail**: the bot parses Spotify's embed page, which is undocumented. Its format has probably changed and the parser in `src/musicbot/spotify.py` needs updating.
 - **Bot is "speaking" but nobody hears anything**: `davey` is pinned to `0.1.7` because `davey` 0.2.0 makes voice silent with `discord.py` 2.7.1. Do not upgrade `davey` or `discord.py` (the update script deliberately leaves them alone, and the image build fails if either one moved); rebuild with `docker compose build bot` (or `uv sync` outside Docker) to restore the pin. After any change to either, verify audio is actually audible.
+- **yt-dlp fails with a Deno / JS runtime error**: Deno is pinned in the `Dockerfile` (`DENO_VERSION`). Bump it if yt-dlp starts requiring a newer Deno, then run `deploy/update.sh`.
 - **`docker: permission denied`**: your user is not in the `docker` group yet, or you have not logged in again since being added.
 - **`unable to open database file`**: the container user (UID 1000 by default) cannot write `data/`; see "Data directory" above.
 - **Slash commands missing**: with `DEV_GUILD_ID` unset, global sync can take a while; set it for instant sync in one server.

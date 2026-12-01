@@ -11,7 +11,6 @@ data/
 tests/
 docs/
 deploy/
-Dockerfile
 docker-compose.yml
 *.swp
 *.swo
