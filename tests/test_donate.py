@@ -50,7 +50,9 @@ def make_cog(channel, text_channel_id=5):
         event_hooks=[], panel=SimpleNamespace(channel=lambda p: channel)
     )
     bot = SimpleNamespace(
-        players=SimpleNamespace(get=lambda gid: player), get_cog=lambda name: music
+        players=SimpleNamespace(get=lambda gid: player),
+        get_cog=lambda name: music,
+        storage=FakeStorage(),
     )
     return DonateCog(bot), player, music
 
@@ -173,3 +175,64 @@ async def test_donate_command_forbidden_attachment_falls_back_to_text():
     await cog.donate.callback(cog, SimpleNamespace(response=response))
     assert response.sent == [DONATE_TEXT]
     assert response.files == [None]
+
+
+class FakeStorage:
+    def __init__(self):
+        self.auto = {}
+
+    def get_settings(self, guild_id):
+        return SimpleNamespace(donate_auto=self.auto.get(guild_id, True))
+
+    def set_donate_auto(self, guild_id, enabled):
+        self.auto[guild_id] = enabled
+
+
+def with_storage(cog):
+    return cog.bot.storage
+
+
+async def test_nothing_posted_when_auto_is_off():
+    channel = FakeChannel()
+    cog, _, _ = make_cog(channel)
+    with_storage(cog).auto[1] = False
+    for _ in range(6):
+        await cog.on_player_event(PlayerEvent("track_start", 1))
+    assert channel.sent == []
+
+
+async def test_turning_auto_back_on_starts_a_fresh_count():
+    channel = FakeChannel()
+    cog, _, _ = make_cog(channel)
+    storage = with_storage(cog)
+    await cog.on_player_event(PlayerEvent("track_start", 1))
+    await cog.on_player_event(PlayerEvent("track_start", 1))
+    response = FakeResponse()
+    await cog.donate.callback(cog, SimpleNamespace(response=response, guild_id=1), "off")
+    await cog.donate.callback(cog, SimpleNamespace(response=response, guild_id=1), "on")
+    assert storage.auto[1] is True
+    await cog.on_player_event(PlayerEvent("track_start", 1))
+    assert channel.sent == []  # would have been the 3rd without the reset
+    await cog.on_player_event(PlayerEvent("track_start", 1))
+    await cog.on_player_event(PlayerEvent("track_start", 1))
+    assert channel.sent == [DONATE_TEXT]
+
+
+@pytest.mark.parametrize("choice, enabled", [("off", False), ("on", True)])
+async def test_donate_auto_toggle_replies_publicly_without_donate_text(choice, enabled):
+    cog, _, _ = make_cog(FakeChannel())
+    storage = with_storage(cog)
+    response = FakeResponse()
+    await cog.donate.callback(cog, SimpleNamespace(response=response, guild_id=1), choice)
+    assert storage.auto[1] is enabled
+    assert response.sent == [f"Automatic donate messages are now **{choice}** for this server."]
+    assert response.files == [None]
+
+
+async def test_plain_donate_unchanged_and_leaves_setting_alone():
+    cog, _, _ = make_cog(FakeChannel())
+    storage = with_storage(cog)
+    response = FakeResponse()
+    await cog.donate.callback(cog, SimpleNamespace(response=response, guild_id=1), None)
+    assert response.sent == [DONATE_TEXT]
+    assert storage.auto == {}

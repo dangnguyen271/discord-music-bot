@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import discord
 from discord import app_commands
@@ -36,6 +36,8 @@ class DonateCog(commands.Cog, name="Donate"):
         if event.kind == "disconnected":
             self._counters.pop(event.guild_id, None)
         elif event.kind == "track_start":
+            if not self.bot.storage.get_settings(event.guild_id).donate_auto:
+                return
             counter = self._counters.setdefault(event.guild_id, DonateCounter())
             if counter.on_track_start():
                 await self._post(event.guild_id)
@@ -60,8 +62,19 @@ class DonateCog(commands.Cog, name="Donate"):
                 log.warning("Can't post the donate message in channel %s (guild %s): %s", player.text_channel_id, guild_id, e)
 
     @app_commands.command(description="Support the bot")
+    @app_commands.describe(auto="Turn the automatic donate message (every 3rd song) on or off")
     @app_commands.guild_only()
-    async def donate(self, interaction: discord.Interaction) -> None:
+    async def donate(
+        self, interaction: discord.Interaction, auto: Literal["on", "off"] | None = None
+    ) -> None:
+        if auto is not None:
+            self.bot.storage.set_donate_auto(interaction.guild_id, auto == "on")
+            # Fresh start: turning it back on counts 3 songs from now, not from before.
+            self._counters.pop(interaction.guild_id, None)
+            await interaction.response.send_message(
+                f"Automatic donate messages are now **{auto}** for this server."
+            )
+            return
         kwargs = qr_kwargs()
         try:
             await interaction.response.send_message(DONATE_TEXT, **kwargs)

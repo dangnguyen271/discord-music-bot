@@ -75,5 +75,7 @@ Run in a private test server first, then once in the real server. Join a voice c
 ## Donate
 - [ ] `/donate` replies publicly with the three-line donate text (Vietnamese diacritics intact)
 - [ ] Play 3 songs (any source, autoplay included): the donate text is posted in the music channel when the 3rd starts, and again at the 6th
+- [ ] `/donate auto:off` replies publicly "Automatic donate messages are now **off** for this server." (no donate text); play 3+ songs: nothing is posted; plain `/donate` still works
+- [ ] `/donate auto:on`: the message returns after 3 more songs; the setting survives a bot restart
 - [ ] A song resumed after a dropped stream does not count as a new song
 - [ ] After the bot leaves the voice channel and rejoins, the count starts again from 0

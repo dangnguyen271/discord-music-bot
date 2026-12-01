@@ -73,7 +73,7 @@ Never run it while the Docker bot is up with the same token.
 | `/autoplay <on/off>` | Keep playing related tracks when the queue ends |
 | `/playlist save\|load\|list\|show\|delete` | Shared saved playlists per server |
 | `/wrap [user]` | Top songs, artists and listeners of the last 7 days (server or one member) |
-| `/donate` | Show the donation details with the payment QR image attached (also posted automatically after every 3rd song) |
+| `/donate [auto]` | Show the donation details with the payment QR image attached (also posted automatically after every 3rd song). `auto: on\|off` turns that automatic message on or off for the server (default on; the count restarts when toggled) |
 
 The bot leaves after 1 minute alone in a channel, or after 10 minutes idle or paused.
 

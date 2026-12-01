@@ -16,7 +16,8 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS guild_settings (
     guild_id INTEGER PRIMARY KEY,
     autoplay INTEGER NOT NULL DEFAULT 0,
-    volume INTEGER NOT NULL DEFAULT 100
+    volume INTEGER NOT NULL DEFAULT 100,
+    donate_auto INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS playlists (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -66,6 +67,7 @@ _ARTIST_SUFFIXES = [
 class GuildSettings:
     autoplay: bool = False
     volume: int = 100
+    donate_auto: bool = True
 
 
 class PlaylistError(Exception):
@@ -122,7 +124,16 @@ class Storage:
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.create_function("artist_key", 1, _artist_key, deterministic=True)
         self._conn.executescript(_SCHEMA)
+        self._migrate()
         self._conn.commit()
+
+    def _migrate(self) -> None:
+        # Databases created before the donate toggle lack the column; existing rows get ON.
+        columns = {r[1] for r in self._conn.execute("PRAGMA table_info(guild_settings)")}
+        if "donate_auto" not in columns:
+            self._conn.execute(
+                "ALTER TABLE guild_settings ADD COLUMN donate_auto INTEGER NOT NULL DEFAULT 1"
+            )
 
     def close(self) -> None:
         self._conn.close()
@@ -131,17 +142,27 @@ class Storage:
 
     def get_settings(self, guild_id: int) -> GuildSettings:
         row = self._conn.execute(
-            "SELECT autoplay, volume FROM guild_settings WHERE guild_id = ?", (guild_id,)
+            "SELECT autoplay, volume, donate_auto FROM guild_settings WHERE guild_id = ?", (guild_id,)
         ).fetchone()
         if row is None:
             return GuildSettings()
-        return GuildSettings(autoplay=bool(row[0]), volume=min(row[1], MAX_VOLUME))
+        return GuildSettings(
+            autoplay=bool(row[0]), volume=min(row[1], MAX_VOLUME), donate_auto=bool(row[2])
+        )
 
     def set_autoplay(self, guild_id: int, enabled: bool) -> None:
         with self._conn:
             self._conn.execute(
                 "INSERT INTO guild_settings (guild_id, autoplay) VALUES (?, ?) "
                 "ON CONFLICT(guild_id) DO UPDATE SET autoplay = excluded.autoplay",
+                (guild_id, int(enabled)),
+            )
+
+    def set_donate_auto(self, guild_id: int, enabled: bool) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO guild_settings (guild_id, donate_auto) VALUES (?, ?) "
+                "ON CONFLICT(guild_id) DO UPDATE SET donate_auto = excluded.donate_auto",
                 (guild_id, int(enabled)),
             )
 

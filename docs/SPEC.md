@@ -87,6 +87,7 @@ Intents: `guilds`, `voice_states`.
 | `/playlist show name:<text>` | Show tracks in a playlist |
 | `/playlist delete name:<text>` | Delete a playlist |
 | `/wrap [user]` | Weekly stats for the server, or one member (see §18) |
+| `/donate [auto:on\|off]` | Post the donate text + payment QR. The same message is also posted automatically after every 3rd song start in a server. `auto` toggles that automatic message per guild (default **on**, anyone may change it, public reply, no donate text posted); the 3-song count restarts on toggle |
 
 Replies: success messages **public** ("Added **X** (3:45) — position 4"); errors **ephemeral**.
 
@@ -133,7 +134,7 @@ If the last track wasn't a YouTube video or no candidate is found, stop normally
 
 - **Not persisted:** queue, current track, loop mode, played history (lost on restart).
 - **Persisted (SQLite):** saved playlists (per guild, shared by all members), guild settings
-  (`autoplay`, `volume`), play history for `/wrap` (rolling 7 days only, see §18).
+  (`autoplay`, `volume`, `donate_auto`), play history for `/wrap` (rolling 7 days only, see §18).
 - Saved playlist tracks store `title`, `url` (or lazy search query for unresolved Spotify items), `duration`.
 
 ## 12. Operations

@@ -310,3 +310,39 @@ def test_prune_plays(db):
 )
 def test_normalize_artist(uploader, title, expected):
     assert normalize_artist(uploader, title) == expected
+
+
+def test_donate_auto_defaults_on_and_persists(tmp_path):
+    path = str(tmp_path / "bot.db")
+    s = Storage(path)
+    assert s.get_settings(1).donate_auto is True
+    s.set_donate_auto(1, False)
+    s.set_autoplay(1, True)  # other settings don't disturb it
+    s.close()
+    s2 = Storage(path)
+    assert s2.get_settings(1) == GuildSettings(True, 100, False)
+    assert s2.get_settings(2).donate_auto is True
+    s2.set_donate_auto(1, True)
+    assert s2.get_settings(1).donate_auto is True
+    s2.close()
+
+
+def test_migrates_old_schema_db_keeping_rows_donate_auto_on(tmp_path):
+    import sqlite3
+
+    path = str(tmp_path / "old.db")
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE guild_settings (guild_id INTEGER PRIMARY KEY, "
+        "autoplay INTEGER NOT NULL DEFAULT 0, volume INTEGER NOT NULL DEFAULT 100)"
+    )
+    conn.execute("INSERT INTO guild_settings VALUES (7, 1, 40)")
+    conn.commit()
+    conn.close()
+    s = Storage(path)
+    assert s.get_settings(7) == GuildSettings(True, 40, True)
+    s.set_donate_auto(7, False)
+    s.close()
+    s2 = Storage(path)  # reopening an already-migrated db is fine
+    assert s2.get_settings(7) == GuildSettings(True, 40, False)
+    s2.close()
