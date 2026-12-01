@@ -1,3 +1,5 @@
+import unicodedata
+
 import pytest
 
 from musicbot.models import Track
@@ -207,6 +209,29 @@ def test_top_artists_normalised_grouped_limited(db):
     db.record_play(1, song("s8", uploader="Y"), 60, MONDAY_NOON + 8)
     stats = db.weekly_stats(1, since=0)
     assert stats.top_artists == [("X", 3), ("Y", 2), ("U", 1), ("V", 1), ("W", 1)]
+
+
+def test_top_artists_grouped_across_unicode_forms_and_case(db):
+    nfc = unicodedata.normalize("NFC", "Sơn Tùng M-TP")
+    nfd = unicodedata.normalize("NFD", "Sơn Tùng M-TP")
+    assert nfc != nfd
+    for i, uploader in enumerate([nfd, nfc, "SƠN TÙNG M-TP", nfd + " - Topic"]):
+        db.record_play(1, song(f"s{i}", uploader=uploader), 60, MONDAY_NOON + i)
+    db.record_play(1, song("q", uploader="queen"), 60, MONDAY_NOON + 10)
+    db.record_play(1, song("q2", uploader="Queen"), 60, MONDAY_NOON + 11)
+    stats = db.weekly_stats(1, since=0)
+    # Display name: the most recent play's spelling, stored in NFC.
+    assert stats.top_artists == [(nfc, 4), ("Queen", 2)]
+    artists = [r[0] for r in db._conn.execute("SELECT artist FROM plays ORDER BY played_at")]
+    assert artists[:4] == [nfc, nfc, "SƠN TÙNG M-TP", nfc]
+
+
+def test_normalize_artist_returns_nfc():
+    nfd = unicodedata.normalize("NFD", "Đen Vâu")
+    assert normalize_artist(nfd, "x") == unicodedata.normalize("NFC", "Đen Vâu")
+    assert normalize_artist(None, unicodedata.normalize("NFD", "Hà Anh Tuấn - Tháng Tư")) == (
+        unicodedata.normalize("NFC", "Hà Anh Tuấn")
+    )
 
 
 def test_top_listeners_excludes_autoplay_limited_to_three(db):

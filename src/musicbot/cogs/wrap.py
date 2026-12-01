@@ -10,7 +10,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from musicbot.wrap import EMPTY_MESSAGE, WINDOW_SECONDS, build_wrap_embed
+from musicbot.wrap import EMPTY_MESSAGE, WINDOW_SECONDS, build_wrap_embed, member_empty_message
 
 if TYPE_CHECKING:
     from musicbot.bot import MusicBot
@@ -51,7 +51,8 @@ class WrapCog(commands.Cog, name="Wrap"):
         )
         embed = build_wrap_embed(stats, user.display_name if user else guild.name)
         if embed is None:
-            await interaction.response.send_message(EMPTY_MESSAGE, ephemeral=True)
+            message = member_empty_message(user.display_name) if user else EMPTY_MESSAGE
+            await interaction.response.send_message(message, ephemeral=True)
             return
         await interaction.response.send_message(embed=embed)
 

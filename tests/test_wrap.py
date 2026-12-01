@@ -139,5 +139,12 @@ async def test_wrap_command_member_view(wrap_cog):
 
 async def test_wrap_command_empty_week_is_ephemeral(wrap_cog):
     i = interaction()
-    await wrap_cog.wrap.callback(wrap_cog, i, SimpleNamespace(id=99, display_name="Nobody"))
+    i.guild.id = 2  # no plays in this server
+    await wrap_cog.wrap.callback(wrap_cog, i, None)
     assert i.response.sent == [(EMPTY_MESSAGE, None, True)]
+
+
+async def test_wrap_command_member_without_plays_is_ephemeral(wrap_cog):
+    i = interaction()
+    await wrap_cog.wrap.callback(wrap_cog, i, SimpleNamespace(id=99, display_name="No*body"))
+    assert i.response.sent == [("No plays requested by No\\*body in the last 7 days.", None, True)]

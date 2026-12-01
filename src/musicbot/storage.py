@@ -1,6 +1,7 @@
 import re
 import sqlite3
 import time
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,14 +87,20 @@ def normalize_artist(uploader: str | None, title: str) -> str:
 
     Lazy Spotify tracks carry the Spotify artist as their uploader; YouTube
     uploads carry the channel name, cleaned of "- Topic"/"VEVO"/"Official".
+    The result is NFC-normalised, so composed and decomposed spellings match.
     """
-    name = (uploader or "").strip()
+    name = unicodedata.normalize("NFC", uploader or "").strip()
     if not name:
-        artist, sep, _ = title.partition(" - ")
+        artist, sep, _ = unicodedata.normalize("NFC", title).partition(" - ")
         return artist.strip() if sep and artist.strip() else "Unknown"
     for suffix in _ARTIST_SUFFIXES:
         name = suffix.sub("", name).strip()
     return name
+
+
+def _artist_key(artist: str) -> str:
+    """Grouping key for artists: case-insensitive, whatever the Unicode form."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", artist).casefold())
 
 
 def _song_key(track: Track) -> str:
@@ -113,6 +120,7 @@ class Storage:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.create_function("artist_key", 1, _artist_key, deterministic=True)
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
 
@@ -273,7 +281,7 @@ class Storage:
             total_plays=total_plays,
             total_seconds=total_seconds,
             top_songs=top("title", "video_key", TOP_SONGS),
-            top_artists=top("artist", "artist", TOP_ARTISTS),
+            top_artists=top("artist", "artist_key(artist)", TOP_ARTISTS),
             top_listeners=listeners,
             busiest_day=self._busiest_day(where, params),
         )

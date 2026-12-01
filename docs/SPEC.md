@@ -191,7 +191,8 @@ If the last track wasn't a YouTube video or no candidate is found, stop normally
   title), title, artist, requester, duration, seconds listened.
 - **Artist:** the uploader with a trailing " - Topic", "VEVO" or "Official" / "Official (Artist)
   Channel" stripped; for Spotify tracks the Spotify artist; with no uploader, the part of the title
-  before " - ", else "Unknown".
+  before " - ", else "Unknown". Stored NFC-normalised; artists are grouped case-insensitively and
+  shown with their latest spelling.
 - **Retention:** rolling 7 days; older rows are deleted at startup and hourly.
 - **`/wrap [user]`** (guild only, no voice requirement): public embed "🎧 Weekly wrap — <server name>"
   (or "— <member display name>" with `user`, counting only that member's requests) over the last
@@ -199,4 +200,5 @@ If the last track wasn't a YouTube video or no candidate is found, stop normally
   Top listeners (3, mentions; server view only), Busiest day (local weekday of the bot host).
   Rankings: most plays first, ties to the most recently played; songs grouped by song key and shown
   with their latest title; titles cut to 60 characters. Empty week → ephemeral
-  "No plays recorded in the last 7 days yet."
+  "No plays recorded in the last 7 days yet." (with `user`: "No plays requested by <display name> in
+  the last 7 days.")

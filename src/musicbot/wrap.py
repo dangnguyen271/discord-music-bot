@@ -8,6 +8,10 @@ from musicbot.storage import WeeklyStats
 WINDOW_DAYS = 7
 WINDOW_SECONDS = WINDOW_DAYS * 24 * 3600
 EMPTY_MESSAGE = "No plays recorded in the last 7 days yet."
+
+
+def member_empty_message(display_name: str) -> str:
+    return f"No plays requested by {escape_markdown(display_name)} in the last {WINDOW_DAYS} days."
 # Song titles and artist names are cut to this many characters in the lists,
 # which keeps every field well under Discord's 1024-character limit.
 TITLE_LIMIT = 60
