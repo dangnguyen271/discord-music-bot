@@ -26,6 +26,18 @@ log = logging.getLogger(__name__)
 PAGE_SIZE = 10
 QUEUE_END_FOOTER = "Queue finished — /play to add more"
 _NEXT_LOOP = {LoopMode.OFF: LoopMode.TRACK, LoopMode.TRACK: LoopMode.QUEUE, LoopMode.QUEUE: LoopMode.OFF}
+VoiceChannel = discord.VoiceChannel | discord.StageChannel
+
+
+def voice_refusal(decision: VoiceDecision, bot_channel: str | None) -> str | None:
+    """SPEC §5 wording for a refused decision; `bot_channel` is the bot channel's mention."""
+    if decision is VoiceDecision.REFUSE_NOT_IN_VC:
+        return "Join a voice channel first."
+    if decision is VoiceDecision.REFUSE_BUSY:
+        return f"I'm busy in {bot_channel} — join there."
+    if decision is VoiceDecision.REFUSE_WRONG_VC:
+        return f"You need to be in {bot_channel} to do that." if bot_channel else "I'm not in a voice channel."
+    return None
 
 
 def _looks_like_url(text: str) -> bool:
@@ -66,8 +78,8 @@ class MusicCog(commands.Cog, name="Music"):
             # The first followup would replace the public "thinking…" message and stay public.
             try:
                 await interaction.delete_original_response()
-            except discord.HTTPException:
-                pass
+            except discord.HTTPException as e:
+                log.debug("Could not delete deferred response: %s", e)
         await interaction.followup.send(content, ephemeral=ephemeral)
 
     @staticmethod
@@ -75,15 +87,20 @@ class MusicCog(commands.Cog, name="Music"):
         channel = player.voice.channel if player.voice is not None else None
         return channel is not None and not any(not m.bot for m in channel.members)
 
-    async def ensure_voice(self, interaction: discord.Interaction, wants_join: bool) -> GuildPlayer | None:
-        """Apply the voice-channel rules; send the ephemeral refusal and return None if refused."""
+    @staticmethod
+    def _connected(player: GuildPlayer) -> bool:
+        return player.voice is not None and player.voice.is_connected()
+
+    def _check_voice(
+        self, interaction: discord.Interaction, wants_join: bool
+    ) -> tuple[GuildPlayer | None, VoiceDecision | None, VoiceChannel | None, str | None]:
+        """The network-free part of the guard: (player, decision, target channel, refusal)."""
         guild, member = interaction.guild, interaction.user
         if guild is None or not isinstance(member, discord.Member):
-            await self._send(interaction, "This only works in a server.", ephemeral=True)
-            return None
+            return None, None, None, "This only works in a server."
         player = self.bot.players.get(guild.id)
         user_ch = member.voice.channel if member.voice is not None else None
-        bot_ch = player.voice.channel if player.voice is not None else None
+        bot_ch = player.voice.channel if self._connected(player) else None
         decision = decide_voice(
             user_ch.id if user_ch else None,
             bot_ch.id if bot_ch else None,
@@ -91,29 +108,48 @@ class MusicCog(commands.Cog, name="Music"):
             bot_alone=self._alone(player),
             wants_join=wants_join,
         )
-        refusal = None
-        if decision is VoiceDecision.REFUSE_NOT_IN_VC:
-            refusal = "Join a voice channel first."
-        elif decision is VoiceDecision.REFUSE_BUSY:
-            refusal = f"I'm busy in {bot_ch.mention} — join there."
-        elif decision is VoiceDecision.REFUSE_WRONG_VC:
-            refusal = (
-                f"You need to be in {bot_ch.mention} to do that." if bot_ch else "I'm not in a voice channel."
-            )
-        elif decision in (VoiceDecision.JOIN, VoiceDecision.MOVE):
+        refusal = voice_refusal(decision, bot_ch.mention if bot_ch else None)
+        if refusal is None and decision in (VoiceDecision.JOIN, VoiceDecision.MOVE):
             perms = user_ch.permissions_for(guild.me)
             if not (perms.connect and perms.speak):
                 refusal = f"I don't have permission to join/speak in {user_ch.mention}."
-            else:
-                try:
-                    await player.connect(user_ch)
-                except (discord.ClientException, TimeoutError):
-                    log.warning("Could not connect to %s in guild %s", user_ch.id, guild.id, exc_info=True)
-                    refusal = f"Couldn't join {user_ch.mention} — try again."
+        return player, decision, user_ch, refusal
+
+    async def _join(
+        self, interaction: discord.Interaction, player: GuildPlayer, decision: VoiceDecision, channel: VoiceChannel
+    ) -> bool:
+        """Connect or move for JOIN/MOVE; send an ephemeral error and return False on failure."""
+        if decision not in (VoiceDecision.JOIN, VoiceDecision.MOVE):
+            return True
+        try:
+            if player.voice is not None and not player.voice.is_connected():
+                await player.on_voice_lost()  # stale voice client: reset before rejoining
+            stale = interaction.guild.voice_client
+            if player.voice is None and stale is not None:
+                await stale.disconnect(force=True)  # otherwise channel.connect() says "already connected"
+            await player.connect(channel)
+        except (discord.ClientException, TimeoutError):
+            log.warning("Could not connect to %s in guild %s", channel.id, player.guild_id, exc_info=True)
+            await self._send(interaction, f"Couldn't join {channel.mention} — try again.", ephemeral=True)
+            return False
+        return True
+
+    async def ensure_voice(self, interaction: discord.Interaction, wants_join: bool) -> GuildPlayer | None:
+        """Apply the voice-channel rules; send the ephemeral refusal and return None if refused."""
+        player, decision, channel, refusal = self._check_voice(interaction, wants_join)
         if refusal is not None:
             await self._send(interaction, refusal, ephemeral=True)
             return None
+        if not await self._join(interaction, player, decision, channel):
+            return None
         return player
+
+    async def _settings_guard(self, interaction: discord.Interaction) -> GuildPlayer | None:
+        """Guild settings: anyone may change them while the bot is not connected."""
+        player = self.bot.players.get(interaction.guild_id)
+        if not self._connected(player):
+            return player
+        return await self.ensure_voice(interaction, wants_join=False)
 
     def _panel_state(self, player: GuildPlayer) -> PanelState | None:
         track = player.queue.current
@@ -154,7 +190,12 @@ class MusicCog(commands.Cog, name="Music"):
                 return
             except (discord.NotFound, discord.Forbidden):
                 player.panel_message_id = None
-        message = await channel.send(embed=embed, view=PanelView(self))
+        try:
+            message = await channel.send(embed=embed, view=PanelView(self))
+        except (discord.NotFound, discord.Forbidden) as e:
+            log.warning("Can't post the panel in channel %s (guild %s): %s", player.text_channel_id, player.guild_id, e)
+            player.text_channel_id = None  # stop retrying until the next /play sets a channel
+            return
         player.panel_message_id = message.id
 
     async def _edit_panel(self, player: GuildPlayer, channel_id: int | None, message_id: int | None, **fields) -> None:
@@ -234,19 +275,25 @@ class MusicCog(commands.Cog, name="Music"):
     @app_commands.describe(query="URL or search text", play_next="Put it at the front of the queue")
     @app_commands.rename(play_next="next")
     async def play(self, interaction: discord.Interaction, query: str, play_next: bool = False) -> None:
-        await interaction.response.defer()
-        was_connected = self.bot.players.get(interaction.guild_id).voice is not None
-        player = await self.ensure_voice(interaction, wants_join=True)
-        if player is None:
+        player, decision, channel, refusal = self._check_voice(interaction, wants_join=True)
+        if refusal is not None:
+            await interaction.response.send_message(refusal, ephemeral=True)
+            return
+        await interaction.response.defer()  # joining and resolving can exceed 3 s
+        if not await self._join(interaction, player, decision, channel):
             return
         try:
             result = await self.bot.resolver.resolve(query, interaction.user.id)
         except ResolveError as e:
             await self._send(interaction, str(e), ephemeral=True)
             return
-        if not was_connected or player.text_channel_id is None:
+        if not self._connected(player):
+            await self._send(interaction, "I left the voice channel — try /play again.", ephemeral=True)
+            return
+        if decision is VoiceDecision.JOIN or player.text_channel_id is None:
             player.text_channel_id = interaction.channel_id
             player.panel_message_id = None
+        starts_now = player.queue.current is None and (play_next or len(player.queue) == 0)
         added = await player.enqueue(result.tracks, front=play_next)
         wanted = len(result.tracks)
         if added == 0:
@@ -254,20 +301,24 @@ class MusicCog(commands.Cog, name="Music"):
         elif added < wanted:
             await self._send(interaction, f"Added {added} of {wanted} — queue full")
         elif wanted == 1:
-            position = 1 if play_next else len(player.queue)
-            await self._send(interaction, f"Added {_label(result.tracks[0])} — position {position}")
+            if starts_now:
+                text = f"Now playing {_label(result.tracks[0])}"
+            else:
+                position = 1 if play_next else len(player.queue)
+                text = f"Added {_label(result.tracks[0])} — position {position}"
+            await self._send(interaction, text)
         else:
             text = f"Added {escape_markdown(result.label)}"
             if result.total_found > wanted:
                 text += f" (first {wanted} of {result.total_found})"
-            await self._send(interaction, text)
+            await self._send(interaction, text + (" — starting now" if starts_now else ""))
 
     @play.autocomplete("query")
     async def play_autocomplete(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
         text = current.strip()
-        if len(text) < 3 or _looks_like_url(text):
-            return []
         try:
+            if len(text) < 3 or _looks_like_url(text):
+                return []
             return search_choices(await self.bot.ytdl.search(text, limit=5, timeout=2.5))
         except Exception:
             log.debug("Autocomplete search failed for %r", text, exc_info=True)
@@ -330,8 +381,9 @@ class MusicCog(commands.Cog, name="Music"):
     async def stop(self, interaction: discord.Interaction) -> None:
         if (player := await self.ensure_voice(interaction, wants_join=False)) is None:
             return
-        await player.stop()
+        # Reply first: disconnecting waits on the gateway and can outlast the 3 s deadline.
         await self._send(interaction, "Stopped and cleared the queue.")
+        await player.stop()
 
     @app_commands.command(name="nowplaying", description="Show the now-playing panel here")
     async def nowplaying(self, interaction: discord.Interaction) -> None:
@@ -349,7 +401,7 @@ class MusicCog(commands.Cog, name="Music"):
 
     @app_commands.command(name="volume", description="Set the volume (0–150%)")
     async def volume(self, interaction: discord.Interaction, level: app_commands.Range[int, 0, 150]) -> None:
-        if (player := await self.ensure_voice(interaction, wants_join=False)) is None:
+        if (player := await self._settings_guard(interaction)) is None:
             return
         try:
             player.set_volume(level)
@@ -406,7 +458,7 @@ class MusicCog(commands.Cog, name="Music"):
 
     @app_commands.command(name="autoplay", description="Turn autoplay on or off")
     async def autoplay(self, interaction: discord.Interaction, enabled: bool) -> None:
-        if (player := await self.ensure_voice(interaction, wants_join=False)) is None:
+        if (player := await self._settings_guard(interaction)) is None:
             return
         self.bot.storage.set_autoplay(player.guild_id, enabled)
         await self._send(interaction, f"Autoplay {'on' if enabled else 'off'}")
