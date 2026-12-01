@@ -1,0 +1,504 @@
+import asyncio
+
+import pytest
+
+from musicbot.models import LoopMode, StreamInfo, Track
+from musicbot.player import GuildPlayer, PlayerManager, default_audio_factory
+from musicbot.storage import Storage
+from musicbot.ytdl import ExtractionError
+
+GUILD = 42
+
+
+def yt(vid: str, **kw) -> Track:
+    """A YouTube track whose 11-char video id is `vid` repeated/padded."""
+    video_id = (vid * 11)[:11]
+    kw.setdefault("duration", 200)
+    return Track(title=vid, url=f"https://www.youtube.com/watch?v={video_id}", **kw)
+
+
+class FakeVoice:
+    def __init__(self, channel):
+        self.channel = channel
+        self.source = None
+        self.paused = False
+        self.disconnect_calls = 0
+        self.moves = []
+        self._after = None
+
+    def play(self, source, *, after=None):
+        assert self.source is None, "already playing"
+        self.source = source
+        self.paused = False
+        self._after = after
+
+    def is_playing(self):
+        return self.source is not None and not self.paused
+
+    def is_paused(self):
+        return self.source is not None and self.paused
+
+    def pause(self):
+        self.paused = True
+
+    def resume(self):
+        self.paused = False
+
+    def stop(self):
+        self._end(None)
+
+    def finish(self, error=None):
+        """Simulate the current source ending on its own (or failing)."""
+        self._end(error)
+
+    def _end(self, error):
+        if self.source is None:
+            return
+        after = self._after
+        self.source = None
+        self.paused = False
+        self._after = None
+        if after is not None:
+            after(error)
+
+    async def disconnect(self, *, force=False):
+        self.disconnect_calls += 1
+        self.stop()
+
+    async def move_to(self, channel):
+        self.moves.append(channel)
+        self.channel = channel
+
+
+class FakeChannel:
+    def __init__(self, channel_id: int = 1):
+        self.id = channel_id
+        self.connect_calls = 0
+
+    async def connect(self):
+        self.connect_calls += 1
+        await asyncio.sleep(0)  # give a concurrent caller the chance to race
+        return FakeVoice(self)
+
+
+class FakeYtdl:
+    def __init__(self):
+        self.stream_calls: list[str] = []
+        self.failing: set[str] = set()
+        self.related_calls: list[tuple[str, set[str]]] = []
+        self.related_result: Track | None = None
+
+    async def stream(self, track):
+        self.stream_calls.append(track.title)
+        if track.title in self.failing:
+            raise ExtractionError(f"boom {track.title}")
+        return StreamInfo(f"https://cdn.example/{track.title}", {}, track)
+
+    async def related(self, video_id, exclude):
+        self.related_calls.append((video_id, set(exclude)))
+        return self.related_result
+
+
+class FakeSource:
+    def __init__(self, stream, start, volume_pct):
+        self.stream = stream
+        self.start = start
+        self.volume = volume_pct / 100
+
+
+class RecordingFactory:
+    def __init__(self):
+        self.calls: list[tuple[str, int, int]] = []
+
+    def __call__(self, stream, start, volume_pct):
+        self.calls.append((stream.track.title, start, volume_pct))
+        return FakeSource(stream, start, volume_pct)
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+class Harness:
+    def __init__(self):
+        self.ytdl = FakeYtdl()
+        self.storage = Storage(":memory:")
+        self.events = []
+        self.handler_error: Exception | None = None
+        self.factory = RecordingFactory()
+        self.clock = FakeClock()
+        self.channel = FakeChannel()
+        self.player = GuildPlayer(
+            GUILD,
+            self.ytdl,
+            self.storage,
+            self.on_event,
+            audio_factory=self.factory,
+            clock=self.clock,
+        )
+
+    async def on_event(self, event):
+        self.events.append(event)
+        if self.handler_error is not None:
+            raise self.handler_error
+
+    @property
+    def kinds(self):
+        return [e.kind for e in self.events]
+
+    @property
+    def voice(self) -> FakeVoice:
+        return self.player.voice
+
+    async def connect(self):
+        await self.player.connect(self.channel)
+        return self.player.voice
+
+    async def play(self, *tracks):
+        await self.connect()
+        await self.player.enqueue(list(tracks))
+        await settle()
+
+
+async def settle():
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+@pytest.fixture
+def h():
+    harness = Harness()
+    yield harness
+    harness.storage.close()
+
+
+async def test_enqueue_starts_playback_and_emits_track_start(h):
+    await h.connect()
+    added = await h.player.enqueue([yt("a")])
+    await settle()
+    assert added == 1
+    assert h.kinds == ["track_start"]
+    assert h.events[0].guild_id == GUILD
+    assert h.events[0].track.title == "a"
+    assert h.player.queue.current.title == "a"
+    assert h.player.is_playing
+    assert h.voice.source.stream.stream_url == "https://cdn.example/a"
+    assert list(h.player.history) == ["aaaaaaaaaaa"]
+
+
+async def test_stream_resolved_at_play_time(h):
+    await h.play(yt("a"), yt("b"))
+    assert h.ytdl.stream_calls == ["a"]
+    h.voice.finish()
+    await settle()
+    assert h.ytdl.stream_calls == ["a", "b"]
+
+
+async def test_track_finish_advances(h):
+    await h.play(yt("a"), yt("b"))
+    h.voice.finish()
+    await settle()
+    assert h.kinds == ["track_start", "track_start"]
+    assert h.events[1].track.title == "b"
+    assert h.player.queue.current.title == "b"
+    assert h.player.queue.upcoming == []
+
+
+async def test_failed_track_emits_error_and_advances(h):
+    h.ytdl.failing.add("a")
+    await h.play(yt("a"), yt("b"))
+    assert h.kinds == ["track_error", "track_start"]
+    assert h.events[0].track.title == "a"
+    assert h.events[0].message == "boom a"
+    assert h.events[1].track.title == "b"
+
+
+async def test_playback_error_in_after_callback_emits_error_and_advances(h):
+    await h.play(yt("a"), yt("b"))
+    h.voice.finish(RuntimeError("ffmpeg died"))
+    await settle()
+    assert h.kinds == ["track_start", "track_error", "track_start"]
+    assert h.events[1].track.title == "a"
+    assert h.events[1].message == "ffmpeg died"
+    assert h.player.queue.current.title == "b"
+
+
+async def test_queue_end_emits_queue_end_when_autoplay_off(h):
+    await h.play(yt("a"))
+    h.voice.finish()
+    await settle()
+    assert h.kinds == ["track_start", "queue_end"]
+    assert h.ytdl.related_calls == []
+    assert h.player.queue.current is None
+    assert not h.player.is_playing
+
+
+async def test_autoplay_enqueues_related_not_in_history(h):
+    h.storage.set_autoplay(GUILD, True)
+    h.ytdl.related_result = yt("r")
+    await h.play(yt("a"), yt("b"))
+    h.voice.finish()
+    await settle()
+    h.voice.finish()
+    await settle()
+    assert h.ytdl.related_calls == [("bbbbbbbbbbb", {"aaaaaaaaaaa", "bbbbbbbbbbb"})]
+    assert h.kinds == ["track_start", "track_start", "track_start"]
+    assert h.events[2].track.title == "r"
+    assert h.player.queue.current.title == "r"
+    assert list(h.player.history) == ["aaaaaaaaaaa", "bbbbbbbbbbb", "rrrrrrrrrrr"]
+
+
+async def test_autoplay_without_candidate_emits_queue_end(h):
+    h.storage.set_autoplay(GUILD, True)
+    await h.play(yt("a"))
+    h.voice.finish()
+    await settle()
+    assert len(h.ytdl.related_calls) == 1
+    assert h.kinds == ["track_start", "queue_end"]
+
+
+async def test_autoplay_only_after_natural_end(h):
+    h.storage.set_autoplay(GUILD, True)
+    h.ytdl.related_result = yt("r")
+    await h.play(yt("a"))
+    await h.player.skip()
+    await settle()
+    assert h.ytdl.related_calls == []
+    assert h.kinds == ["track_start", "queue_end"]
+
+
+async def test_seek_replays_current_with_offset(h):
+    await h.play(yt("a", duration=200), yt("b"))
+    await h.player.seek(90)
+    await settle()
+    assert h.factory.calls[-1] == ("a", 90, 100)
+    assert h.voice.source.start == 90
+    assert h.player.queue.current.title == "a"
+    assert [t.title for t in h.player.queue.upcoming] == ["b"]
+    assert h.kinds == ["track_start"]
+    assert h.player.position == 90
+    h.clock.now += 5
+    assert h.player.position == 95
+
+
+async def test_seek_rejects_live_and_past_end(h):
+    with pytest.raises(ValueError):
+        await h.player.seek(10)  # nothing playing
+    await h.play(yt("a", duration=100))
+    with pytest.raises(ValueError):
+        await h.player.seek(100)
+    with pytest.raises(ValueError):
+        await h.player.seek(-1)
+    h.voice.finish()
+    await settle()
+    await h.player.enqueue([yt("l", duration=None, is_live=True)])
+    await settle()
+    assert h.player.queue.current.title == "l"
+    with pytest.raises(ValueError):
+        await h.player.seek(10)
+
+
+async def test_volume_applies_and_persists(h):
+    await h.play(yt("a"), yt("b"))
+    assert h.factory.calls[-1] == ("a", 0, 100)
+    h.player.set_volume(50)
+    assert h.voice.source.volume == 0.5
+    assert h.storage.get_settings(GUILD).volume == 50
+    h.voice.finish()
+    await settle()
+    assert h.factory.calls[-1] == ("b", 0, 50)
+    with pytest.raises(ValueError):
+        h.player.set_volume(151)
+    with pytest.raises(ValueError):
+        h.player.set_volume(-1)
+    assert h.storage.get_settings(GUILD).volume == 50
+
+
+async def test_stop_clears_and_emits_disconnected(h):
+    await h.play(yt("a"), yt("b"))
+    voice = h.voice
+    await h.player.stop()
+    await settle()
+    assert voice.disconnect_calls == 1
+    assert h.player.voice is None
+    assert len(h.player.queue) == 0
+    assert h.player.queue.current is None
+    assert h.kinds == ["track_start", "disconnected"]
+    assert h.ytdl.stream_calls == ["a"]
+
+
+async def test_stop_prevents_autoplay(h):
+    h.storage.set_autoplay(GUILD, True)
+    h.ytdl.related_result = yt("r")
+    await h.play(yt("a"))
+    await h.player.stop()
+    await settle()
+    assert h.ytdl.related_calls == []
+    assert h.kinds == ["track_start", "disconnected"]
+
+
+async def test_external_disconnect_resets_state(h):
+    await h.play(yt("a"), yt("b"))
+    h.player.queue.loop = LoopMode.QUEUE
+    voice = h.voice
+    await h.player.on_voice_lost()
+    await settle()
+    assert len(h.player.queue) == 0
+    assert h.player.queue.current is None
+    assert h.player.queue.loop is LoopMode.OFF
+    assert h.player.voice is None
+    assert voice.disconnect_calls == 0
+    assert h.kinds == ["track_start", "disconnected"]
+    await h.player.on_voice_lost()
+    assert h.kinds == ["track_start", "disconnected"]
+
+
+async def test_concurrent_enqueue_connects_once(h):
+    async def connect_and_enqueue(track):
+        await h.player.connect(h.channel)
+        await h.player.enqueue([track])
+
+    await asyncio.gather(connect_and_enqueue(yt("a")), connect_and_enqueue(yt("b")))
+    await settle()
+    assert h.channel.connect_calls == 1
+    assert h.player.queue.current.title == "a"
+    assert [t.title for t in h.player.queue.upcoming] == ["b"]
+    assert h.kinds == ["track_start"]
+
+
+async def test_connect_is_noop_in_same_channel_and_moves_otherwise(h):
+    voice = await h.connect()
+    await h.player.connect(h.channel)
+    assert h.channel.connect_calls == 1
+    other = FakeChannel(2)
+    await h.player.connect(other)
+    assert other.connect_calls == 0
+    assert voice.moves == [other]
+    assert h.player.voice is voice
+
+
+async def test_enqueue_when_not_connected_only_queues(h):
+    added = await h.player.enqueue([yt("a"), yt("b")])
+    await settle()
+    assert added == 2
+    assert h.ytdl.stream_calls == []
+    assert h.player.queue.current is None
+    assert len(h.player.queue) == 2
+    assert h.events == []
+
+
+async def test_enqueue_front_while_playing(h):
+    await h.play(yt("a"), yt("b"))
+    await h.player.enqueue([yt("c")], front=True)
+    await settle()
+    assert [t.title for t in h.player.queue.upcoming] == ["c", "b"]
+    assert h.kinds == ["track_start"]
+
+
+async def test_skip_moves_to_next_track(h):
+    await h.play(yt("a"), yt("b"))
+    await h.player.skip()
+    await settle()
+    assert h.player.queue.current.title == "b"
+    assert h.kinds == ["track_start", "track_start"]
+
+
+async def test_skip_with_loop_track_moves_on(h):
+    await h.play(yt("a"), yt("b"))
+    h.player.queue.loop = LoopMode.TRACK
+    h.voice.finish()
+    await settle()
+    assert h.player.queue.current.title == "a"  # natural end repeats
+    await h.player.skip()
+    await settle()
+    assert h.player.queue.current.title == "b"
+    assert [e.track.title for e in h.events] == ["a", "a", "b"]
+
+
+async def test_failing_track_with_loop_track_does_not_loop_forever(h):
+    await h.play(yt("a"), yt("b"))
+    h.player.queue.loop = LoopMode.TRACK
+    h.ytdl.failing.add("a")
+    h.voice.finish()  # natural end, loop TRACK → replay a, which now fails
+    await settle()
+    assert h.ytdl.stream_calls == ["a", "a", "b"]
+    assert h.kinds == ["track_start", "track_error", "track_start"]
+    assert h.player.queue.current.title == "b"
+
+
+async def test_playback_error_with_loop_track_moves_on(h):
+    await h.play(yt("a"), yt("b"))
+    h.player.queue.loop = LoopMode.TRACK
+    h.voice.finish(RuntimeError("ffmpeg died"))
+    await settle()
+    assert h.kinds == ["track_start", "track_error", "track_start"]
+    assert h.player.queue.current.title == "b"
+
+
+async def test_failing_only_track_with_loop_queue_ends(h):
+    h.ytdl.failing.add("a")
+    await h.connect()
+    h.player.queue.loop = LoopMode.QUEUE
+    await h.player.enqueue([yt("a")])
+    await settle()
+    assert h.ytdl.stream_calls == ["a"]
+    assert h.kinds == ["track_error", "queue_end"]
+
+
+async def test_pause_resume_position_accounting(h):
+    await h.play(yt("a"))
+    assert h.player.position == 0
+    h.clock.now += 10
+    assert h.player.position == 10
+    assert h.player.pause() is True
+    assert h.player.pause() is False
+    assert h.player.is_paused and not h.player.is_playing
+    h.clock.now += 30
+    assert h.player.position == 10
+    assert h.player.resume() is True
+    assert h.player.resume() is False
+    assert h.player.is_playing
+    h.clock.now += 5
+    assert h.player.position == 15
+
+
+async def test_on_event_exception_does_not_break_playback(h):
+    h.handler_error = RuntimeError("handler bug")
+    await h.play(yt("a"), yt("b"))
+    h.voice.finish()
+    await settle()
+    assert h.kinds == ["track_start", "track_start"]
+    assert h.player.queue.current.title == "b"
+
+
+async def test_enqueue_after_queue_end_restarts_playback(h):
+    await h.play(yt("a"))
+    h.voice.finish()
+    await settle()
+    await h.player.enqueue([yt("b")])
+    await settle()
+    assert h.kinds == ["track_start", "queue_end", "track_start"]
+    assert h.player.queue.current.title == "b"
+
+
+async def test_player_manager_creates_on_demand():
+    storage = Storage(":memory:")
+
+    async def on_event(event):
+        pass
+
+    manager = PlayerManager(FakeYtdl(), storage, on_event)
+    first = manager.get(1)
+    assert manager.get(1) is first
+    second = manager.get(2)
+    assert first.guild_id == 1 and second.guild_id == 2
+    assert manager.all() == [first, second]
+    storage.close()
+
+
+def test_default_audio_factory_is_importable():
+    assert callable(default_audio_factory)

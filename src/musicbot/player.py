@@ -1,0 +1,309 @@
+"""Per-guild playback state machine driving a discord.py voice client."""
+
+import asyncio
+import logging
+import shlex
+import time
+from collections import deque
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Literal
+
+import discord
+
+from musicbot.models import StreamInfo, Track
+from musicbot.queue import TrackQueue
+from musicbot.ytdl import ExtractionError
+
+log = logging.getLogger(__name__)
+
+HISTORY_SIZE = 50
+MAX_VOLUME = 150
+
+
+@dataclass
+class PlayerEvent:
+    kind: Literal["track_start", "track_error", "queue_end", "disconnected"]
+    guild_id: int
+    track: Track | None = None
+    message: str | None = None
+
+
+EventHandler = Callable[[PlayerEvent], Awaitable[None]]
+AudioFactory = Callable[[StreamInfo, int, int], discord.AudioSource]
+
+
+def default_audio_factory(stream: StreamInfo, start: int, volume_pct: int) -> discord.AudioSource:
+    before = ["-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"]
+    if start > 0:
+        before.append(f"-ss {start}")
+    if stream.http_headers:
+        headers = "".join(f"{k}: {v}\r\n" for k, v in stream.http_headers.items())
+        before.append(f"-headers {shlex.quote(headers)}")
+    audio = discord.FFmpegPCMAudio(
+        stream.stream_url, before_options=" ".join(before), options="-vn"
+    )
+    return discord.PCMVolumeTransformer(audio, volume=volume_pct / 100)
+
+
+class GuildPlayer:
+    def __init__(
+        self,
+        guild_id: int,
+        ytdl,
+        storage,
+        on_event: EventHandler,
+        audio_factory: AudioFactory = default_audio_factory,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.guild_id = guild_id
+        self.queue = TrackQueue()
+        self.voice: discord.VoiceClient | None = None
+        self.history: deque[str] = deque(maxlen=HISTORY_SIZE)
+        self.text_channel_id: int | None = None
+        self.panel_message_id: int | None = None
+
+        self._ytdl = ytdl
+        self._storage = storage
+        self._on_event = on_event
+        self._audio_factory = audio_factory
+        self._clock = clock
+        self._lock = asyncio.Lock()
+        # Task running _run(); while alive it owns advancing the queue.
+        self._task: asyncio.Task | None = None
+        # Bumped whenever a source is replaced or torn down, so the `after`
+        # callback of an outdated source is ignored.
+        self._generation = 0
+        self._skip_requested = False
+        self._source: discord.AudioSource | None = None
+        self._stream: StreamInfo | None = None
+        self._start_offset = 0
+        self._started_at = 0.0
+        self._paused_at: float | None = None
+        self._paused_total = 0.0
+
+    # --- state ---------------------------------------------------------------
+
+    @property
+    def is_playing(self) -> bool:
+        return self.voice is not None and self.voice.is_playing()
+
+    @property
+    def is_paused(self) -> bool:
+        return self.voice is not None and self.voice.is_paused()
+
+    @property
+    def position(self) -> int:
+        if self._source is None:
+            return 0
+        now = self._paused_at if self._paused_at is not None else self._clock()
+        return int(self._start_offset + (now - self._started_at - self._paused_total))
+
+    def _idle(self) -> bool:
+        running = self._task is not None and not self._task.done()
+        return self.queue.current is None and not running
+
+    # --- commands ------------------------------------------------------------
+
+    async def connect(self, channel: discord.VoiceChannel) -> None:
+        async with self._lock:
+            if self.voice is not None:
+                if self.voice.channel != channel:
+                    await self.voice.move_to(channel)
+                return
+            self.voice = await channel.connect()
+
+    async def enqueue(self, tracks: list[Track], *, front: bool = False) -> int:
+        async with self._lock:
+            added = self.queue.add(tracks, front=front)
+            if added and self.voice is not None and self._idle():
+                self._task = asyncio.create_task(self._run())
+            return added
+
+    async def skip(self) -> bool:
+        if self.voice is None or self._source is None:
+            return False
+        self._skip_requested = True
+        self.voice.stop()
+        return True
+
+    def pause(self) -> bool:
+        if not self.is_playing:
+            return False
+        self.voice.pause()
+        self._paused_at = self._clock()
+        return True
+
+    def resume(self) -> bool:
+        if not self.is_paused:
+            return False
+        self.voice.resume()
+        if self._paused_at is not None:
+            self._paused_total += self._clock() - self._paused_at
+            self._paused_at = None
+        return True
+
+    async def stop(self) -> None:
+        await self._teardown(disconnect=True)
+
+    async def on_voice_lost(self) -> None:
+        await self._teardown(disconnect=False)
+
+    async def seek(self, seconds: int) -> None:
+        track = self.queue.current
+        if track is None or self._source is None or self._stream is None or self.voice is None:
+            raise ValueError("Nothing is playing")
+        if track.is_live:
+            raise ValueError("Can't seek in a live stream")
+        if track.duration is None:
+            raise ValueError("This track's length is unknown")
+        if not 0 <= seconds < track.duration:
+            raise ValueError("Position is outside the track")
+        source = self._audio_factory(self._stream, seconds, self._volume())
+        # _play bumps the generation, so the stopped source's `after` is ignored.
+        self.voice.stop()
+        self._play(source, start=seconds)
+
+    def set_volume(self, pct: int) -> None:
+        if not 0 <= pct <= MAX_VOLUME:
+            raise ValueError(f"Volume must be between 0 and {MAX_VOLUME}")
+        if self._source is not None and hasattr(self._source, "volume"):
+            self._source.volume = pct / 100
+        self._storage.set_volume(self.guild_id, pct)
+
+    # --- playback driving ----------------------------------------------------
+
+    def _volume(self) -> int:
+        return self._storage.get_settings(self.guild_id).volume
+
+    async def _emit(self, kind: str, track: Track | None = None, message: str | None = None):
+        try:
+            await self._on_event(PlayerEvent(kind, self.guild_id, track, message))
+        except Exception:
+            log.exception("on_event handler failed for %s in guild %s", kind, self.guild_id)
+
+    def _play(self, source: discord.AudioSource, start: int) -> None:
+        self._generation += 1
+        generation = self._generation
+        loop = asyncio.get_running_loop()
+
+        def after(error: Exception | None) -> None:
+            # Runs on discord.py's audio thread.
+            try:
+                loop.call_soon_threadsafe(self._on_source_end, generation, error)
+            except RuntimeError:  # event loop already closed (shutdown)
+                pass
+
+        self._source = source
+        self._skip_requested = False
+        self._start_offset = start
+        self._started_at = self._clock()
+        self._paused_at = None
+        self._paused_total = 0.0
+        self.voice.play(source, after=after)
+
+    def _on_source_end(self, generation: int, error: Exception | None) -> None:
+        if generation != self._generation:
+            return
+        skipped = self._skip_requested
+        self._skip_requested = False
+        self._source = None
+        self._stream = None
+        self._task = asyncio.create_task(self._after_track(error, skipped))
+
+    async def _after_track(self, error: Exception | None, skipped: bool) -> None:
+        if error is not None:
+            await self._emit("track_error", self.queue.current, str(error))
+            self.queue.current = None  # drop it so no loop mode retries it forever
+            await self._run()
+        else:
+            await self._run(skipped=skipped, natural=not skipped)
+
+    async def _run(self, *, skipped: bool = False, natural: bool = False) -> None:
+        """Advance until a track is playing or the queue is exhausted."""
+        while self.voice is not None:
+            track = self.queue.advance(skipped=skipped)
+            skipped = False
+            if track is None:
+                if natural:
+                    natural = False
+                    candidate = await self._autoplay_candidate()
+                    if candidate is not None and len(self.queue) == 0:
+                        self.queue.add([candidate])
+                    if len(self.queue):
+                        continue
+                await self._emit("queue_end")
+                if len(self.queue):  # something was enqueued while we were emitting
+                    continue
+                return
+            natural = False
+            if await self._start(track):
+                return
+            self.queue.current = None  # drop the failed track (see _after_track)
+
+    async def _start(self, track: Track) -> bool:
+        """Resolve and play `track`. Returns False if it failed (error emitted)."""
+        try:
+            stream = await self._ytdl.stream(track)
+            if self.voice is None:
+                return True
+            source = self._audio_factory(stream, 0, self._volume())
+            self.queue.current = stream.track
+            self._stream = stream
+            self._play(source, start=0)
+        except Exception as e:
+            if not isinstance(e, ExtractionError):
+                log.exception("Could not start %r in guild %s", track.title, self.guild_id)
+            self._source = None
+            self._stream = None
+            await self._emit("track_error", track, str(e))
+            return False
+        if stream.track.video_id is not None:
+            self.history.append(stream.track.video_id)
+        await self._emit("track_start", stream.track)
+        return True
+
+    async def _autoplay_candidate(self) -> Track | None:
+        if not self._storage.get_settings(self.guild_id).autoplay or not self.history:
+            return None
+        return await self._ytdl.related(self.history[-1], set(self.history))
+
+    async def _teardown(self, *, disconnect: bool) -> None:
+        voice = self.voice
+        if voice is None:
+            if disconnect:
+                self.queue.clear()
+            return
+        self.voice = None
+        self._generation += 1
+        task = self._task
+        self._task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+        self.queue.clear()
+        self._source = None
+        self._stream = None
+        self._skip_requested = False
+        self._paused_at = None
+        voice.stop()
+        if disconnect:
+            await voice.disconnect()
+        await self._emit("disconnected")
+
+
+class PlayerManager:
+    def __init__(self, ytdl, storage, on_event: EventHandler) -> None:
+        self._ytdl = ytdl
+        self._storage = storage
+        self._on_event = on_event
+        self._players: dict[int, GuildPlayer] = {}
+
+    def get(self, guild_id: int) -> GuildPlayer:
+        player = self._players.get(guild_id)
+        if player is None:
+            player = GuildPlayer(guild_id, self._ytdl, self._storage, self._on_event)
+            self._players[guild_id] = player
+        return player
+
+    def all(self) -> list[GuildPlayer]:
+        return list(self._players.values())
