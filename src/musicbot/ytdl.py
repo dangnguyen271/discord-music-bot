@@ -1,0 +1,205 @@
+"""yt-dlp adapter: the only module that talks to yt-dlp."""
+
+import asyncio
+import logging
+from dataclasses import replace
+from typing import Protocol
+
+import yt_dlp
+from yt_dlp.utils import DownloadError, ExtractorError
+
+from musicbot.models import StreamInfo, Track
+
+log = logging.getLogger(__name__)
+
+# player_client lists tried in order; [] means yt-dlp's default.
+FALLBACK_CLIENTS: list[list[str]] = [[], ["tv"], ["web_safari"]]
+
+_BAD_TITLES = {"[Private video]", "[Deleted video]"}
+_OK_AVAILABILITY = {"public", "unlisted"}
+
+
+class ExtractionError(Exception):
+    pass
+
+
+class Extractor(Protocol):
+    def extract(self, url: str, opts: dict) -> dict: ...
+
+
+class YtDlpExtractor:
+    def extract(self, url: str, opts: dict) -> dict:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except (DownloadError, ExtractorError) as e:
+            raise ExtractionError(str(e)) from e
+        if not isinstance(info, dict):
+            raise ExtractionError(f"No information returned for {url}")
+        return info
+
+
+def _source(info: dict, default: str = "direct") -> str:
+    key = str(info.get("ie_key") or info.get("extractor_key") or "")
+    if key.startswith("Youtube"):
+        return "youtube"
+    if key.lower().startswith("soundcloud"):
+        return "soundcloud"
+    return "direct" if key else default
+
+
+def _track_from_info(info: dict, default_source: str = "direct") -> Track | None:
+    source = _source(info, default_source)
+    url = info.get("webpage_url")
+    if not url and source == "youtube" and info.get("id"):
+        url = f"https://www.youtube.com/watch?v={info['id']}"
+    if not url and info.get("url"):
+        url = info["url"]
+    if not url:
+        return None
+    duration = info.get("duration")
+    thumbnail = info.get("thumbnail")
+    if not thumbnail and info.get("thumbnails"):
+        thumbnail = info["thumbnails"][-1].get("url")
+    return Track(
+        title=info.get("title") or url,
+        url=url,
+        duration=int(duration) if duration is not None else None,
+        uploader=info.get("uploader") or info.get("channel"),
+        thumbnail=thumbnail,
+        is_live=info.get("live_status") == "is_live" or bool(info.get("is_live")),
+        source=source,
+    )
+
+
+def _is_available(entry: dict) -> bool:
+    if entry.get("title") in _BAD_TITLES:
+        return False
+    availability = entry.get("availability")
+    if availability is not None and availability not in _OK_AVAILABILITY:
+        return False
+    return bool(entry.get("id") or entry.get("url") or entry.get("webpage_url"))
+
+
+def _tracks_from_entries(entries: list) -> list[Track]:
+    tracks = []
+    for entry in entries:
+        if not entry or not _is_available(entry):
+            continue
+        track = _track_from_info(entry, "youtube")
+        if track is not None:
+            tracks.append(track)
+    return tracks
+
+
+class YtdlSource:
+    def __init__(
+        self,
+        extractor: Extractor,
+        pot_url: str,
+        fallback_clients: list[list[str]] = FALLBACK_CLIENTS,
+    ) -> None:
+        self._extractor = extractor
+        self._pot_url = pot_url
+        self._fallback_clients = fallback_clients
+
+    def _opts(self, **extra) -> dict:
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extractor_args": {"youtubepot-bgutilhttp": {"base_url": [self._pot_url]}},
+        }
+        opts.update(extra)
+        return opts
+
+    async def _extract(self, url: str, opts: dict) -> dict:
+        return await asyncio.to_thread(self._extractor.extract, url, opts)
+
+    async def search(self, query: str, limit: int = 5, timeout: float = 2.5) -> list[Track]:
+        opts = self._opts(extract_flat="in_playlist")
+        try:
+            info = await asyncio.wait_for(self._extract(f"ytsearch{limit}:{query}", opts), timeout)
+        except TimeoutError:
+            log.warning("Search timed out for %r", query)
+            return []
+        return _tracks_from_entries(info.get("entries") or [])
+
+    async def resolve_url(self, url: str, limit: int = 200) -> list[Track]:
+        info = await self._extract(url, self._opts(extract_flat="in_playlist"))
+        if "entries" in info:
+            return _tracks_from_entries(list(info["entries"] or []))[:limit]
+        track = _track_from_info(info)
+        if track is None:
+            raise ExtractionError(f"Could not read track info from {url}")
+        return [track]
+
+    async def stream(self, track: Track) -> StreamInfo:
+        lazy = track.url is None
+        is_youtube = lazy or track.source == "youtube"
+        attempts: list[tuple[str, list[str] | None, str]] = []
+        if is_youtube:
+            target = f"ytsearch1:{track.query}" if lazy else track.url
+            for clients in self._fallback_clients:
+                attempts.append((target, clients, "youtube"))
+            sc_query = track.query if lazy else f"{track.uploader or ''} {track.title}".strip()
+            attempts.append((f"scsearch1:{sc_query}", None, "soundcloud"))
+        else:
+            attempts.append((track.url, None, track.source))
+
+        for target, clients, source in attempts:
+            args = {"youtubepot-bgutilhttp": {"base_url": [self._pot_url]}}
+            if clients:
+                args["youtube"] = {"player_client": clients}
+            opts = self._opts(format="bestaudio/best", noplaylist=True, extractor_args=args)
+            try:
+                info = await self._extract(target, opts)
+                if info.get("entries"):
+                    info = next(iter(info["entries"]))
+                if not info or not info.get("url"):
+                    raise ExtractionError("no stream url in result")
+            except ExtractionError as e:
+                log.warning("Stream attempt failed for %r (clients=%s): %s", track.title, clients, e)
+                continue
+            return StreamInfo(
+                stream_url=info["url"],
+                http_headers=info.get("http_headers", {}),
+                track=self._refresh(track, info, source),
+            )
+        raise ExtractionError(f"Could not get a stream for '{track.title}'")
+
+    @staticmethod
+    def _refresh(track: Track, info: dict, source: str) -> Track:
+        fresh = _track_from_info(info, source)
+        new = replace(track)
+        if fresh is not None:
+            new.title = info.get("title") or track.title
+            new.url = fresh.url
+            new.duration = fresh.duration if fresh.duration is not None else track.duration
+            new.uploader = fresh.uploader or track.uploader
+            new.thumbnail = fresh.thumbnail or track.thumbnail
+            new.is_live = fresh.is_live
+        if source == "soundcloud":
+            new.source = "soundcloud"
+        elif fresh is not None:
+            new.source = fresh.source if info.get("ie_key") or info.get("extractor_key") else source
+        else:
+            new.source = source
+        return new
+
+    async def related(self, video_id: str, exclude: set[str]) -> Track | None:
+        url = f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}"
+        opts = self._opts(extract_flat="in_playlist", playlist_items="2:11")
+        try:
+            info = await self._extract(url, opts)
+        except ExtractionError as e:
+            log.warning("Related lookup failed for %s: %s", video_id, e)
+            return None
+        for entry in info.get("entries") or []:
+            if not entry or entry.get("id") in exclude or entry.get("id") == video_id:
+                continue
+            if not _is_available(entry):
+                continue
+            track = _track_from_info(entry, "youtube")
+            if track is not None:
+                return track
+        return None
