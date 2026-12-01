@@ -1,8 +1,12 @@
+import logging
+from importlib.resources import files
 from types import SimpleNamespace
 
 import discord
+import pytest
 
 from musicbot.cogs.donate import DonateCog
+from musicbot import donate as donate_mod
 from musicbot.donate import DONATE_TEXT, DonateCounter
 from musicbot.player import PlayerEvent
 
@@ -27,12 +31,14 @@ def test_counter_reset():
 class FakeChannel:
     def __init__(self, error=None):
         self.sent: list[str] = []
+        self.files: list[discord.File | None] = []
         self.error = error
 
-    async def send(self, content):
+    async def send(self, content, **kwargs):
         if self.error:
             raise self.error
         self.sent.append(content)
+        self.files.append(kwargs.get("file"))
 
 
 def make_cog(channel, text_channel_id=5):
@@ -92,9 +98,11 @@ async def test_unsendable_channel_is_swallowed(caplog):
 class FakeResponse:
     def __init__(self):
         self.sent = []
+        self.files = []
 
-    async def send_message(self, content):
+    async def send_message(self, content, **kwargs):
         self.sent.append(content)
+        self.files.append(kwargs.get("file"))
 
 
 async def test_donate_command_replies_publicly():
@@ -102,3 +110,40 @@ async def test_donate_command_replies_publicly():
     response = FakeResponse()
     await cog.donate.callback(cog, SimpleNamespace(response=response))
     assert response.sent == [DONATE_TEXT]
+    assert [f.filename for f in response.files] == ["donate_qr.png"]
+
+
+def test_qr_asset_is_a_png():
+    data = (files("musicbot") / "assets" / "donate_qr.png").read_bytes()
+    assert data.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+async def test_auto_message_attaches_a_fresh_qr_file_each_time():
+    channel = FakeChannel()
+    cog, _, _ = make_cog(channel)
+    for _ in range(6):
+        await cog.on_player_event(PlayerEvent("track_start", 1))
+    assert channel.sent == [DONATE_TEXT, DONATE_TEXT]
+    assert [f.filename for f in channel.files] == ["donate_qr.png", "donate_qr.png"]
+    assert channel.files[0] is not channel.files[1]
+
+
+@pytest.fixture
+def no_asset(monkeypatch):
+    monkeypatch.setattr(donate_mod, "_QR_WARNED", False)
+    monkeypatch.setattr(donate_mod, "_QR_ASSET", files("musicbot") / "assets" / "missing.png")
+
+
+async def test_missing_asset_sends_text_only_and_warns_once(no_asset, caplog):
+    channel = FakeChannel()
+    cog, _, _ = make_cog(channel)
+    response = FakeResponse()
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            await cog.on_player_event(PlayerEvent("track_start", 1))
+        await cog.donate.callback(cog, SimpleNamespace(response=response))
+    assert channel.sent == [DONATE_TEXT]
+    assert channel.files == [None]
+    assert response.sent == [DONATE_TEXT]
+    assert response.files == [None]
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1

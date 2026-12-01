@@ -9,7 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from musicbot.donate import DONATE_TEXT, DonateCounter
+from musicbot.donate import DONATE_TEXT, DonateCounter, qr_kwargs
 from musicbot.player import PlayerEvent
 
 if TYPE_CHECKING:
@@ -45,7 +45,7 @@ class DonateCog(commands.Cog, name="Donate"):
         if player.text_channel_id is None:
             return
         try:
-            await self.bot.get_cog("Music").panel.channel(player).send(DONATE_TEXT)
+            await self.bot.get_cog("Music").panel.channel(player).send(DONATE_TEXT, **qr_kwargs())
         except (discord.NotFound, discord.Forbidden) as e:
             if guild_id not in self._warned:
                 self._warned.add(guild_id)
@@ -54,7 +54,7 @@ class DonateCog(commands.Cog, name="Donate"):
     @app_commands.command(description="Support the bot")
     @app_commands.guild_only()
     async def donate(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_message(DONATE_TEXT)
+        await interaction.response.send_message(DONATE_TEXT, **qr_kwargs())
 
 
 async def setup(bot: MusicBot) -> None:
