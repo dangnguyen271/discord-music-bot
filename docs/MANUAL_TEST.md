@@ -1,0 +1,62 @@
+# Manual test checklist
+
+Run in a private test server first, then once in the real server. Join a voice channel before testing playback.
+
+## Sources (`/play`)
+- [ ] YouTube video URL
+- [ ] YouTube playlist URL (all tracks queued)
+- [ ] YouTube Music URL
+- [ ] Spotify track URL
+- [ ] Spotify album URL
+- [ ] Spotify playlist URL
+- [ ] SoundCloud URL
+- [ ] Direct `.mp3` URL
+- [ ] Plain-text search (autocomplete suggestions appear, picking one plays it)
+- [ ] `/play next:True` puts the track at the front of the queue
+
+## Commands
+- [ ] `/queue` (and `/queue page:2` with a long queue)
+- [ ] `/skip`
+- [ ] `/pause` and `/resume`
+- [ ] `/stop` clears the queue and leaves the channel
+- [ ] `/nowplaying` posts the panel in the current text channel
+- [ ] `/volume` at 0, 100, 150; value is remembered next session
+- [ ] `/seek` with `1:23`, `83` and `1:02:03`; invalid input is refused politely
+- [ ] `/loop` off / track / queue
+- [ ] `/shuffle`
+- [ ] `/remove` valid and invalid position
+- [ ] `/autoplay` on and off
+- [ ] `/playlist save`, `/playlist load`, `/playlist list`, `/playlist show`, `/playlist delete`
+- [ ] `/playlist save` with an existing name overwrites; autocomplete lists names
+- [ ] Commands are refused for users not in the bot's voice channel
+
+## Now-playing panel buttons
+- [ ] Pause/resume
+- [ ] Skip
+- [ ] Stop
+- [ ] Loop (cycles modes)
+- [ ] Shuffle
+- [ ] Buttons still work after a bot restart (persistent view)
+
+## Voice behaviour
+- [ ] Busy in another voice channel: a second user asking from a different channel is refused
+- [ ] Bot idle in channel A: `/play` from channel B moves it
+- [ ] Bot leaves after 1 minute alone in the channel
+- [ ] Bot leaves after 10 minutes idle or paused
+- [ ] Admin disconnects the bot from voice: it recovers and can join again on the next `/play`
+
+## Autoplay
+- [ ] Autoplay on: when the queue ends, a related track starts
+- [ ] Autoplay off: playback ends and the bot idles
+- [ ] The autoplay setting persists across a bot restart
+
+## Edge cases
+- [ ] Queue-full notice (500 tracks) shows "Added N of M — queue full" / "Queue is full"
+- [ ] A playlist containing an unavailable/private video skips it and continues with the rest
+
+## Operations
+- [ ] `kill -9` of the bot process: systemd restarts it within seconds
+- [ ] Reboot: the bot comes back online by itself (linger enabled)
+- [ ] `systemctl --user list-timers` shows `musicbot-update.timer`
+- [ ] `deploy/update.sh --dry-run` prints versions and exits 0
+- [ ] After any davey / discord.py change: verify audio is actually audible (the bot showing "speaking" is not enough)

@@ -1,0 +1,15 @@
+[Unit]
+Description=Discord music bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/discord-music-bot
+Environment=PATH=%h/.deno/bin:%h/.local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.local/bin/uv run --no-sync python -m musicbot
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

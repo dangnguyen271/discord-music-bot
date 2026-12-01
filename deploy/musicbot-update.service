@@ -1,0 +1,6 @@
+[Unit]
+Description=Update yt-dlp, bgutil and deno for the music bot
+
+[Service]
+Type=oneshot
+ExecStart=%h/discord-music-bot/deploy/update.sh
