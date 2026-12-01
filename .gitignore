@@ -1,5 +1,6 @@
 .superpowers/
-.env
+.env*
+!.env.example
 .venv/
 data/
 __pycache__/

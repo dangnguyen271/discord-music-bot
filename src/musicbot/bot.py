@@ -1,5 +1,7 @@
 import functools
+import asyncio
 import logging
+import signal
 
 import aiohttp
 import discord
@@ -31,11 +33,24 @@ class MusicBot(commands.Bot):
         super().__init__(
             command_prefix=commands.when_mentioned,
             intents=intents,
+            allowed_mentions=discord.AllowedMentions.none(),
             allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=False, private_channel=False),
         )
         self.settings = settings
+        self._closing = False
+        self._shutdown_task: asyncio.Task | None = None
+
+    def _request_shutdown(self) -> None:
+        """SIGTERM handler: schedule close() once (Client.run only handles SIGINT)."""
+        if self._shutdown_task is None:
+            log.info("SIGTERM received, shutting down")
+            self._shutdown_task = asyncio.get_running_loop().create_task(self.close())
 
     async def setup_hook(self) -> None:
+        try:
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, self._request_shutdown)
+        except (NotImplementedError, RuntimeError):  # e.g. Windows
+            pass
         self.storage = Storage(self.settings.db_path)
         self.http_session = aiohttp.ClientSession()
         self.ytdl = YtdlSource(YtDlpExtractor(), self.settings.pot_provider_url)
@@ -60,11 +75,21 @@ class MusicBot(commands.Bot):
             await cog.on_player_event(event)
 
     async def close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
         for player in self.players.all() if hasattr(self, "players") else []:
             try:
                 await player.stop()
             except Exception:
                 log.exception("Failed to stop player in guild %s", player.guild_id)
+        # Unloading the cogs cancels the idle loop and suggestion tasks, which use
+        # the session and storage closed below.
+        for extension in list(self.extensions):
+            try:
+                await self.unload_extension(extension)
+            except Exception:
+                log.exception("Failed to unload %s", extension)
         if hasattr(self, "http_session"):
             await self.http_session.close()
         if hasattr(self, "storage"):

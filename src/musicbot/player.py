@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 import discord
+from discord.errors import FFmpegProcessError
 
 from musicbot.models import StreamInfo, Track
 from musicbot.queue import TrackQueue
@@ -19,11 +20,13 @@ log = logging.getLogger(__name__)
 
 HISTORY_SIZE = 50
 MAX_VOLUME = 150
-VOICE_LOST_MESSAGE = "Lost voice connection — use /play to resume"
+VOICE_LOST_MESSAGE = "Lost voice connection — use /play to start again"
 # A source that ends on its own more than this many seconds before the track's
 # duration died early (e.g. ffmpeg got a 403) and is resumed where it stopped.
 PREMATURE_END_SLACK = 5
 MAX_RESUMES = 3
+# A resumed source that then plays this many seconds without dying earns back the budget.
+RESUME_RESET_SECONDS = 30
 
 
 class _VoiceLost(Exception):
@@ -43,7 +46,7 @@ AudioFactory = Callable[[StreamInfo, int, int], discord.AudioSource]
 
 
 def default_audio_factory(stream: StreamInfo, start: int, volume_pct: int) -> discord.AudioSource:
-    before = ["-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"]
+    before = ["-reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 5"]
     if start > 0:
         before.append(f"-ss {start}")
     if stream.http_headers:
@@ -93,6 +96,7 @@ class GuildPlayer:
         self._paused_at: float | None = None
         self._paused_total = 0.0
         self._resumes = 0  # premature-end resumes of the current track
+        self._resume_start = 0  # position of the latest premature-end resume
         # Runner task while it awaits ytdl.stream() for queue.current; skip cancels it.
         self._resolving: asyncio.Task | None = None
 
@@ -237,7 +241,14 @@ class GuildPlayer:
         self._source = None
         self._stream = None
         track = self.queue.current
-        if error is None and not skipped and self._ended_early(track, position):
+        if self._resumes and position - self._resume_start >= RESUME_RESET_SECONDS:
+            self._resumes = 0  # the resumed source played fine for a while
+        # With the PCMVolumeTransformer wrapper, discord.py's AudioPlayer passes
+        # after(None) because the transformer hides the FFmpeg source's
+        # `_current_error`; a dead ffmpeg may still surface as FFmpegProcessError,
+        # so treat it like a clean end for the premature-end check.
+        died_quietly = error is None or isinstance(error, FFmpegProcessError)
+        if died_quietly and not skipped and self._ended_early(track, position):
             self._task = asyncio.create_task(self._recover(track, position))
         else:
             self._task = asyncio.create_task(self._after_track(error, skipped))
@@ -258,6 +269,7 @@ class GuildPlayer:
             await self._run()
             return
         self._resumes += 1
+        self._resume_start = position
         log.warning(
             "%r ended early at %ss of %ss in guild %s; resuming (%d/%d)",
             track.title, position, track.duration, self.guild_id, self._resumes, MAX_RESUMES,

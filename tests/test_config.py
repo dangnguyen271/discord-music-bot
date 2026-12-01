@@ -15,3 +15,7 @@ def test_dev_guild_parsed():
 def test_missing_token():
     with pytest.raises(ValueError, match="DISCORD_TOKEN"):
         load_settings({})
+
+
+def test_repr_hides_token():
+    assert "secret-token" not in repr(load_settings({"DISCORD_TOKEN": "secret-token"}))

@@ -1,10 +1,10 @@
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
 class Settings:
-    discord_token: str
+    discord_token: str = field(repr=False)
     dev_guild_id: int | None
     db_path: str
     pot_provider_url: str

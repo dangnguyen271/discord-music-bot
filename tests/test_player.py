@@ -4,6 +4,8 @@ import shlex
 import discord
 import pytest
 
+from discord.errors import FFmpegProcessError
+
 from musicbot.models import LoopMode, StreamInfo, Track
 from musicbot.player import (
     VOICE_LOST_MESSAGE,
@@ -689,6 +691,26 @@ async def test_resume_budget_resets_for_next_track(h):
     assert h.kinds == ["track_start", "track_start"]
 
 
+async def test_premature_end_with_ffmpeg_process_error_resumes(h):
+    await h.play(yt("a", duration=200), yt("b"))
+    h.clock.now += 30 - h.player.position
+    h.voice.finish(FFmpegProcessError("FFmpeg exited with code 1"))
+    await settle()
+    assert h.ytdl.stream_calls == ["a", "a"]
+    assert h.factory.calls[-1] == ("a", 30, 100)
+    assert h.kinds == ["track_start"]
+
+
+async def test_resume_budget_resets_after_30s_of_good_playback(h):
+    await h.play(yt("a", duration=1000), yt("b"))
+    for at in (30, 70, 110, 150):  # each failure comes 40s after the previous resume
+        h.end_early(at)
+        await settle()
+        assert h.player.queue.current.title == "a"
+    assert h.kinds == ["track_start"]
+    assert h.ytdl.stream_calls == ["a"] * 5
+
+
 async def test_end_near_duration_is_natural(h):
     await h.play(yt("a", duration=200), yt("b"))
     h.end_early(195)
@@ -881,7 +903,7 @@ def test_default_audio_factory_without_offset_or_headers(ffmpeg):
     assert audio.original is rec
     assert rec.source == "https://cdn.example/a.webm"
     assert rec.options == "-vn"
-    assert rec.before_options == "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+    assert rec.before_options == "-reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 5"
 
 
 def test_default_audio_factory_with_offset_and_headers(ffmpeg):
@@ -891,8 +913,9 @@ def test_default_audio_factory_with_offset_and_headers(ffmpeg):
     rec = ffmpeg[-1]
     assert rec.options == "-vn"
     args = shlex.split(rec.before_options)
-    assert args[:6] == [
-        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+    assert args[:8] == [
+        "-reconnect", "1", "-reconnect_streamed", "1",
+        "-reconnect_on_network_error", "1", "-reconnect_delay_max", "5",
     ]
     assert args[args.index("-ss") + 1] == "90"
     assert args[args.index("-headers") + 1] == (
