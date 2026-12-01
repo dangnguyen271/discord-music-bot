@@ -1,0 +1,173 @@
+# Discord Music Bot — Spec
+
+Status: agreed 2026-12-01 (grilling session). Personal bot for a few friends' servers.
+
+## 1. Goal
+
+A self-hosted Discord bot that plays audio in voice channels from YouTube (links, playlists, search),
+YouTube Music, Spotify links, SoundCloud and direct audio URLs, controlled with slash commands.
+
+## 2. Platform & stack
+
+| Concern | Decision |
+|---|---|
+| Host | This Linux box (home IP), always on |
+| Process mgmt | systemd **user** service + `loginctl enable-linger`; auto-start on boot, restart on crash; logs via `journalctl --user -u musicbot` |
+| Language | Python **3.13**, managed by **uv** (project-pinned; system 3.14 untouched) |
+| Discord lib | `discord.py[voice]==2.7.1` (pulls `davey` for mandatory DAVE voice E2EE, `PyNaCl`) |
+| Extraction | `yt-dlp[default]` (includes `yt-dlp-ejs`) + **Deno ≥ 2.3** (JS runtime required by yt-dlp for YouTube) |
+| PO tokens | `bgutil-ytdlp-pot-provider` plugin + its server in **Docker**, bound to `127.0.0.1:4416` |
+| Audio | ffmpeg (system package) |
+| Storage | SQLite file (`data/musicbot.db`), stdlib `sqlite3` |
+| Secrets | `.env` (git-ignored); `.env.example` committed |
+| VCS | git, pushed to a **private GitHub repo** |
+| Tests | pytest (+ pytest-asyncio) for pure logic, written test-first; manual checklist for voice |
+
+## 3. Scope of servers
+
+Multi-guild capable; each guild has an independent player, queue and settings.
+
+## 4. Sources
+
+| Input | Behaviour |
+|---|---|
+| YouTube / YouTube Music video URL | Queue that track |
+| YouTube / YouTube Music playlist URL | Queue up to **200** entries (flat extraction); unavailable/private entries skipped |
+| Video URL that also has `list=` | Queue the video only (not the playlist) |
+| Plain text | YouTube search (see §6 autocomplete); top result if no suggestion picked |
+| Spotify track / album / playlist URL | Read `open.spotify.com/embed/{type}/{id}` page (`__NEXT_DATA__` JSON) → "artist – title" strings → queued as **lazy search tracks** resolved on YouTube at play time. No Spotify account/API |
+| SoundCloud track / set URL | Via yt-dlp (no auth) |
+| Direct audio URL (`.mp3`, `.ogg`, `.m4a`, `.flac`, `.wav`, `.opus`, or anything else yt-dlp's generic extractor accepts) | Played as-is |
+
+### 4.1 Failure fallback chain (per track, at play time)
+
+1. yt-dlp with default YouTube clients (PO-token provider active).
+2. Retry with alternate YouTube player clients (configurable list in `config.py`).
+3. SoundCloud search `scsearch1:"<artist> <title>"`.
+4. Give up: post an error (public: "Couldn't play X, skipping") and advance the queue.
+
+No Google account cookies are used.
+
+### 4.2 Stream URL lifetime
+
+Stream URLs are resolved **at play time**, never at enqueue time (YouTube URLs expire after a few hours).
+
+## 5. Permissions & voice rules
+
+- Anyone in the **same voice channel as the bot** may use every control command.
+- `/play` from a user not in a voice channel → ephemeral error.
+- Bot not connected → joins the user's channel.
+- Bot in another channel of the same guild:
+  - if it is **idle** (nothing playing) or **alone** → moves to the user's channel;
+  - otherwise → ephemeral refusal: "I'm busy in #<channel> — join there."
+- Control commands from a user not in the bot's channel → ephemeral refusal.
+- Bot needs **Connect** and **Speak** in the target channel; missing perms → ephemeral error.
+
+## 6. Commands (slash only; no Message Content intent)
+
+Intents: `guilds`, `voice_states`.
+
+| Command | Behaviour |
+|---|---|
+| `/play query:<text> [next:bool]` | Resolve and enqueue (append, or insert at front when `next`). `query` has **autocomplete**: up to 5 YouTube results ("Title — Channel (m:ss)"), value = video URL. Autocomplete must answer within Discord's 3 s window; on timeout return no suggestions (typing raw text still works). Starts playback if idle |
+| `/queue [page]` | Paginated queue (10/page), total duration, loop/autoplay state |
+| `/skip` | Skip current track |
+| `/pause`, `/resume` | Pause / resume |
+| `/stop` | Clear queue, stop, disconnect, remove now-playing panel buttons |
+| `/nowplaying` | (Re)post the now-playing panel |
+| `/volume level:<0–150>` | Set volume %, applies immediately; remembered per guild (default 100) |
+| `/seek position:<"1:23" \| "83" \| "1:02:03">` | Seek within current track; rejected for live streams or beyond duration |
+| `/loop mode:<off\|track\|queue>` | Loop mode (resets to off when bot disconnects) |
+| `/shuffle` | Shuffle upcoming queue (not the current track) |
+| `/remove position:<int>` | Remove upcoming item (1-based as shown in `/queue`) |
+| `/autoplay enabled:<bool>` | Toggle autoplay; remembered per guild (default **off**) |
+| `/playlist save name:<text>` | Save current track + upcoming queue as a guild playlist (overwrites same name after confirm-free replace) |
+| `/playlist load name:<text> [next:bool]` | Enqueue saved playlist (autocomplete on name) |
+| `/playlist list` | List guild playlists with track counts |
+| `/playlist show name:<text>` | Show tracks in a playlist |
+| `/playlist delete name:<text>` | Delete a playlist |
+
+Replies: success messages **public** ("Added **X** (3:45) — position 4"); errors **ephemeral**.
+
+## 7. Now-playing panel
+
+- One message per guild in the channel where playback was started; on each new track the
+  existing panel is **edited** (re-posted if deleted).
+- Embed: title (link), channel/artist, thumbnail, requester, progress bar `▬▬▬🔘▬▬▬▬ 1:23 / 3:45`
+  (updated on track change and on button press; not live-ticking), loop mode, autoplay, volume, queue length.
+- Buttons: ⏯ pause/resume, ⏭ skip, ⏹ stop, 🔁 cycle loop (off→track→queue), 🔀 shuffle.
+  Buttons follow the same voice-channel permission rule (ephemeral refusal otherwise).
+- On stop/disconnect the panel's buttons are disabled.
+
+## 8. Autoplay
+
+When enabled and the queue empties after a track finishes: fetch the YouTube Mix
+`https://www.youtube.com/watch?v=<id>&list=RD<id>` (flat, entries 2–11), pick the first entry not
+in the guild's **played history** (last 50 video IDs), enqueue it (requester shown as "Autoplay").
+If the last track wasn't a YouTube video or no candidate is found, stop normally.
+
+## 9. Idle / disconnect
+
+- **Alone** (no non-bot members in channel) for **60 s** → disconnect.
+- **Idle** (nothing playing — empty queue, or paused) for **10 min** → disconnect.
+- On disconnect (any cause, including being kicked/moved by an admin): clear queue, reset loop,
+  disable panel buttons, release voice resources.
+
+## 10. Limits
+
+- Queue max **500** items (current excluded). Over-cap adds are truncated with a notice ("Added 120 of 200 — queue full").
+- Playlist/album import max **200** entries per command.
+- No track length limit. Live streams allowed (no seek).
+- Saved playlist max 500 tracks; name 1–50 chars, case-insensitive unique per guild.
+
+## 11. Persistence
+
+- **Not persisted:** queue, current track, loop mode, played history (lost on restart).
+- **Persisted (SQLite):** saved playlists (per guild, shared by all members), guild settings
+  (`autoplay`, `volume`).
+- Saved playlist tracks store `title`, `url` (or lazy search query for unresolved Spotify items), `duration`.
+
+## 12. Operations
+
+- `systemd --user` units: `musicbot.service`; `musicbot-update.timer` daily **05:00** →
+  `deploy/update.sh`: upgrade `yt-dlp`, `yt-dlp-ejs`, `bgutil-ytdlp-pot-provider` in the uv env,
+  `docker pull` + recreate the bgutil container, and restart `musicbot.service` **only if any version changed**.
+- bgutil container: `--restart unless-stopped`, port bound to `127.0.0.1` only.
+- Logging: Python `logging` to stdout (journald), INFO default; `LOG_LEVEL` env override.
+- Slash commands: synced to `DEV_GUILD_ID` when set (instant), globally otherwise.
+
+## 13. Configuration (`.env`)
+
+| Var | Required | Default |
+|---|---|---|
+| `DISCORD_TOKEN` | yes | — |
+| `DEV_GUILD_ID` | no | unset (global sync) |
+| `DB_PATH` | no | `data/musicbot.db` |
+| `POT_PROVIDER_URL` | no | `http://127.0.0.1:4416` |
+| `LOG_LEVEL` | no | `INFO` |
+
+## 14. Testing
+
+- Unit tests (TDD): queue, input classification, Spotify embed parsing (saved HTML fixture),
+  resolver (fake extractor), storage, idle policy, voice guard, timestamp parsing, progress bar, player state machine (fake voice client).
+- Manual checklist `docs/MANUAL_TEST.md` run in a private test server before calling v1 done.
+
+## 15. Manual steps (owner)
+
+1. Discord Developer Portal: create application + bot, copy token, invite with scopes `bot applications.commands`, perms Connect, Speak, Send Messages, Embed Links, View Channel.
+2. `sudo apt install ffmpeg` and install Docker (+ add user to `docker` group).
+3. Create a private GitHub repo.
+
+## 16. Known risks
+
+- YouTube changes frequently → occasional failures; mitigated by daily updates, PO tokens, fallback chain.
+- Spotify embed page is undocumented and may change or truncate long playlists.
+- discord.py has had no release since 2.7.1 (Mar 2026); pin `davey` to a known-good version and verify voice early (Task 2).
+
+## 17. Defaults chosen without explicit discussion (change freely)
+
+- Volume range 0–150, default 100, persisted per guild.
+- Paused counts as idle for the 10-minute timer.
+- Loop mode resets on disconnect.
+- Progress bar is refreshed on events, not live-ticking (avoids rate limits).
+- Saving a playlist with an existing name overwrites it.
