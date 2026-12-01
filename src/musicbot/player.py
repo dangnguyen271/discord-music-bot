@@ -60,8 +60,16 @@ AudioFactory = Callable[[StreamInfo, int, int], discord.AudioSource]
 
 
 def is_passthrough(stream: StreamInfo, volume_pct: int) -> bool:
-    """Whether `stream` at `volume_pct` is played without decoding and re-encoding."""
-    return volume_pct == PASSTHROUGH_VOLUME and stream.codec == "opus"
+    """Whether `stream` at `volume_pct` is played without decoding and re-encoding.
+
+    Only YouTube (incl. lazy Spotify tracks resolved there) is known to serve
+    20 ms Opus packets, which discord.py's player sends one per 20 ms.
+    """
+    return (
+        volume_pct == PASSTHROUGH_VOLUME
+        and stream.codec == "opus"
+        and stream.track.source == "youtube"
+    )
 
 
 def default_audio_factory(stream: StreamInfo, start: int, volume_pct: int) -> discord.AudioSource:
@@ -74,8 +82,13 @@ def default_audio_factory(stream: StreamInfo, start: int, volume_pct: int) -> di
     before_options = " ".join(before)
     if is_passthrough(stream, volume_pct):
         # Remux the Opus packets as they are: no generation loss from re-encoding.
+        # -copypriorss 0: a stream-copy seek starts at the preceding cluster;
+        # drop the packets before the seek point instead of playing them.
         return discord.FFmpegOpusAudio(
-            stream.stream_url, before_options=before_options, options="-vn", codec="copy"
+            stream.stream_url,
+            before_options=before_options,
+            options="-vn -copypriorss 0",
+            codec="copy",
         )
     audio = discord.FFmpegPCMAudio(stream.stream_url, before_options=before_options, options="-vn")
     return discord.PCMVolumeTransformer(audio, volume=volume_pct / 100)
@@ -224,21 +237,19 @@ class GuildPlayer:
     def set_volume(self, pct: int) -> None:
         if not 0 <= pct <= MAX_VOLUME:
             raise ValueError(f"Volume must be between 0 and {MAX_VOLUME}")
-        old = self._volume()
         self._storage.set_volume(self.guild_id, pct)
-        stream, track = self._stream, self.queue.current
-        if self._source is None or stream is None or track is None:
+        source, stream, track = self._source, self._stream, self.queue.current
+        if source is None or stream is None or track is None:
             return
-        if is_passthrough(stream, old) != is_passthrough(stream, pct):
+        if source.is_opus() != is_passthrough(stream, pct) and self._connected():
             # Switching between Opus passthrough and the PCM path needs a new
             # source; continue from where the current one is.
-            if self._connected():
-                paused = self.is_paused
-                self._restart(0 if track.is_live else self.position, pct)
-                if paused:
-                    self.pause()
-        elif hasattr(self._source, "volume"):
-            self._source.volume = pct / 100
+            paused = self.is_paused
+            self._restart(0 if track.is_live else self.position, pct)
+            if paused:
+                self.pause()
+        elif hasattr(source, "volume"):
+            source.volume = pct / 100
 
     def _restart(self, start: int, volume_pct: int) -> None:
         """Replace the current source with a fresh one of the same stream at `start`."""

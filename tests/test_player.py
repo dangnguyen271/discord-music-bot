@@ -14,6 +14,7 @@ from musicbot.player import (
     GuildPlayer,
     PlayerManager,
     default_audio_factory,
+    is_passthrough,
 )
 from musicbot.storage import Storage
 from musicbot.ytdl import ExtractionError
@@ -139,7 +140,11 @@ class FakeSource:
         self.stream = stream
         self.start = start
         self.volume = volume_pct / 100
+        self.opus = is_passthrough(stream, volume_pct)  # like default_audio_factory
         self.cleaned_up = False
+
+    def is_opus(self):
+        return self.opus
 
     def cleanup(self):
         self.cleaned_up = True
@@ -473,6 +478,39 @@ async def test_volume_change_on_non_opus_stream_adjusts_live(h):
     assert h.voice.source is source
     assert source.volume == 0.9
     assert len(h.factory.calls) == 1
+
+
+async def test_volume_crossing_while_disconnected_only_stores(h):
+    h.ytdl.codecs["a"] = "opus"
+    await h.play(yt("a", duration=200))
+    source = h.voice.source
+    h.voice.connected = False
+    h.clock.now += 40
+    h.player.set_volume(90)
+    assert h.storage.get_settings(GUILD).volume == 90
+    assert len(h.factory.calls) == 1
+    assert h.voice.source is source
+
+
+async def test_volume_crossing_on_live_track_restarts_from_start(h):
+    h.ytdl.codecs["l"] = "opus"
+    await h.play(yt("l", duration=None, is_live=True))
+    h.clock.now += 40
+    h.player.set_volume(90)
+    assert h.factory.calls == [("l", 0, 100), ("l", 0, 90)]
+    assert h.voice.source is h.factory.sources[-1]
+
+
+async def test_volume_mode_follows_the_live_source(h):
+    # The playing source decides the current mode, not the stored volume.
+    h.ytdl.codecs["a"] = "opus"
+    await h.play(yt("a", duration=200))
+    assert h.voice.source.is_opus()
+    h.storage.set_volume(GUILD, 90)  # changed behind the player's back
+    h.clock.now += 40
+    h.player.set_volume(80)
+    assert h.factory.calls[-1] == ("a", 40, 80)
+    assert not h.voice.source.is_opus()
 
 
 async def test_volume_restart_keeps_pause(h):
@@ -1051,8 +1089,8 @@ def ffmpeg_opus(monkeypatch):
     return RecordingFFmpegOpus.instances
 
 
-def stream_info(headers, codec=None):
-    return StreamInfo("https://cdn.example/a.webm", headers, yt("a"), codec=codec)
+def stream_info(headers, codec=None, source="youtube"):
+    return StreamInfo("https://cdn.example/a.webm", headers, yt("a", source=source), codec=codec)
 
 
 def test_default_audio_factory_without_offset_or_headers(ffmpeg):
@@ -1097,7 +1135,17 @@ def test_default_audio_factory_passes_opus_through_at_100(ffmpeg, ffmpeg_opus):
     assert audio is rec
     assert rec.codec == "copy"
     assert rec.source == "https://cdn.example/a.webm"
-    assert rec.options == "-vn"
+    # Without -copypriorss 0, a stream-copy seek starts at the preceding
+    # cluster and plays up to ~3 s of audio from before the seek point.
+    assert rec.options == "-vn -copypriorss 0"
+
+
+@pytest.mark.parametrize("source", ["soundcloud", "direct"])
+def test_default_audio_factory_passthrough_only_for_youtube(ffmpeg, ffmpeg_opus, source):
+    audio = default_audio_factory(stream_info({}, codec="opus", source=source), 0, 100)
+    assert ffmpeg_opus == []
+    assert isinstance(audio, discord.PCMVolumeTransformer)
+    assert audio.original is ffmpeg[-1]
 
 
 @pytest.mark.parametrize(
@@ -1117,7 +1165,7 @@ def test_default_audio_factory_same_before_options_in_both_paths(ffmpeg, ffmpeg_
     default_audio_factory(stream_info(headers, codec="opus"), 42, 100)
     default_audio_factory(stream_info(headers, codec="opus"), 42, 90)
     assert ffmpeg_opus[-1].before_options == ffmpeg[-1].before_options
-    assert ffmpeg_opus[-1].options == ffmpeg[-1].options == "-vn"
+    assert ffmpeg[-1].options == "-vn"
     args = shlex.split(ffmpeg_opus[-1].before_options)
     assert args[args.index("-ss") + 1] == "42"
     assert args[args.index("-headers") + 1] == "User-Agent: UA\r\nCookie: a=b\r\n"
