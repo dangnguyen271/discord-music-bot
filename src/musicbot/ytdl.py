@@ -2,9 +2,10 @@
 
 import asyncio
 import logging
+import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Protocol
 
@@ -18,10 +19,13 @@ log = logging.getLogger(__name__)
 # player_client lists tried in order; [] means yt-dlp's default.
 FALLBACK_CLIENTS: list[list[str]] = [[], ["tv"], ["web_safari"]]
 
-# Attempts per YouTube client when the extracted stream URL is refused (403/410).
-# Stream URLs are bound to the extracting IP; with alternating egress IPs a
-# fresh extraction usually yields a URL that works.
-PROBE_ATTEMPTS = 3
+# YouTube stream URLs answer 403 until the info dict's `available_at` (unix
+# time); yt-dlp's own downloader sleeps until then, so we do the same.
+MAX_AVAILABILITY_WAIT = 20.0
+# A probe refused with 403/410 is retried once after this delay, then the
+# stream is re-extracted, up to EXTRACT_ATTEMPTS times per YouTube client.
+REPROBE_DELAY = 2.0
+EXTRACT_ATTEMPTS = 2
 PROBE_TIMEOUT = 5.0
 _REJECTED_STATUSES = {403, 410}
 
@@ -61,6 +65,18 @@ def http_probe(url: str, headers: dict[str, str]) -> int:
     except urllib.error.HTTPError as e:
         e.close()
         return e.code
+
+
+def _available_at(info: dict) -> float | None:
+    """When the selected stream URL starts working: top level, else its format's."""
+    if info.get("available_at") is not None:
+        return float(info["available_at"])
+    selected = list(info.get("requested_formats") or [])
+    selected += [f for f in info.get("formats") or [] if f.get("format_id") == info.get("format_id")]
+    for fmt in selected:
+        if fmt.get("available_at") is not None:
+            return float(fmt["available_at"])
+    return None
 
 
 def _source(info: dict, default: str = "direct") -> str:
@@ -123,11 +139,15 @@ class YtdlSource:
         pot_url: str,
         fallback_clients: list[list[str]] = FALLBACK_CLIENTS,
         prober: Prober = http_probe,
+        clock: Callable[[], float] = time.time,
+        sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._extractor = extractor
         self._pot_url = pot_url
         self._fallback_clients = fallback_clients
         self._prober = prober
+        self._clock = clock
+        self._sleep = sleeper
 
     def _opts(self, **extra) -> dict:
         opts = {
@@ -177,7 +197,7 @@ class YtdlSource:
             if clients:
                 args["youtube"] = {"player_client": clients}
             opts = self._opts(format="bestaudio/best", noplaylist=True, extractor_args=args)
-            tries = PROBE_ATTEMPTS if source == "youtube" else 1
+            tries = EXTRACT_ATTEMPTS if source == "youtube" else 1
             for attempt in range(1, tries + 1):
                 try:
                     info = await self._extract(target, opts)
@@ -190,7 +210,11 @@ class YtdlSource:
                     break
                 headers = info.get("http_headers", {})
                 if source == "youtube":
+                    await self._wait_until_available(info, track)
                     status = await self._probe(info["url"], headers, track)
+                    if status in _REJECTED_STATUSES:
+                        await self._sleep(REPROBE_DELAY)
+                        status = await self._probe(info["url"], headers, track)
                     if status in _REJECTED_STATUSES:
                         log.warning(
                             "Stream URL for %r (video %s) refused with HTTP %d "
@@ -205,6 +229,19 @@ class YtdlSource:
                     track=self._refresh(track, info, source),
                 )
         raise ExtractionError(f"Could not get a stream for '{track.title}'")
+
+    async def _wait_until_available(self, info: dict, track: Track) -> None:
+        available_at = _available_at(info)
+        if available_at is None:
+            return
+        wait = min(available_at - self._clock(), MAX_AVAILABILITY_WAIT)
+        if wait <= 0:
+            return
+        log.info(
+            "Waiting %.1f s for stream availability of %r (video %s)",
+            wait, info.get("title") or track.title, info.get("id") or track.video_id,
+        )
+        await self._sleep(wait)
 
     async def _probe(self, url: str, headers: dict[str, str], track: Track) -> int | None:
         """HTTP status of a ranged GET on `url`, or None if the probe itself failed."""
