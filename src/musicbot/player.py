@@ -19,6 +19,11 @@ log = logging.getLogger(__name__)
 
 HISTORY_SIZE = 50
 MAX_VOLUME = 150
+VOICE_LOST_MESSAGE = "Lost voice connection — use /play to resume"
+
+
+class _VoiceLost(Exception):
+    """The voice client is not connected; no track can be played right now."""
 
 
 @dataclass
@@ -159,6 +164,8 @@ class GuildPlayer:
             raise ValueError("This track's length is unknown")
         if not 0 <= seconds < track.duration:
             raise ValueError("Position is outside the track")
+        if not self._connected():
+            raise ValueError("Not connected to voice")
         source = self._audio_factory(self._stream, seconds, self._volume())
         # _play bumps the generation, so the stopped source's `after` is ignored.
         self.voice.stop()
@@ -245,20 +252,45 @@ class GuildPlayer:
                 if len(self.queue):  # something was enqueued while we were emitting
                     continue
                 return
-            if await self._start(track):
+            try:
+                started = await self._start(track)
+            except _VoiceLost:
+                await self._park(track)
+                return
+            if started:
                 return
             self.queue.current = None  # drop the failed track (see _after_track)
 
+    def _connected(self) -> bool:
+        return self.voice is not None and self.voice.is_connected()
+
     async def _start(self, track: Track) -> bool:
-        """Resolve and play `track`. Returns False if it failed (error emitted)."""
+        """Resolve and play `track`. Returns False if it failed (error emitted).
+
+        Raises _VoiceLost, before consuming anything else, when the voice
+        client is not connected: retrying the next tracks would fail the same way.
+        """
+        if not self._connected():
+            raise _VoiceLost
         try:
             stream = await self._ytdl.stream(track)
             if self.voice is None:
                 return True
+            if not self._connected():
+                raise _VoiceLost
             source = self._audio_factory(stream, 0, self._volume())
+            try:
+                self._play(source, start=0)
+            except discord.ClientException:
+                if self._connected():
+                    raise
+                source.cleanup()
+                raise _VoiceLost from None
             self.queue.current = stream.track
             self._stream = stream
-            self._play(source, start=0)
+        except _VoiceLost:
+            self._source = None
+            raise
         except Exception as e:
             if not isinstance(e, ExtractionError):
                 log.exception("Could not start %r in guild %s", track.title, self.guild_id)
@@ -270,6 +302,13 @@ class GuildPlayer:
             self.history.append(stream.track.video_id)
         await self._emit("track_start", stream.track)
         return True
+
+    async def _park(self, track: Track) -> None:
+        """Put `track` back at the front and stop the run until the next /play."""
+        self.queue.current = None
+        self._stream = None
+        self.queue.add([track], front=True)
+        await self._emit("track_error", track, VOICE_LOST_MESSAGE)
 
     async def _autoplay_candidate(self) -> Track | None:
         if not self._storage.get_settings(self.guild_id).autoplay or not self.history:

@@ -1,9 +1,16 @@
 import asyncio
+import shlex
 
+import discord
 import pytest
 
 from musicbot.models import LoopMode, StreamInfo, Track
-from musicbot.player import GuildPlayer, PlayerManager, default_audio_factory
+from musicbot.player import (
+    VOICE_LOST_MESSAGE,
+    GuildPlayer,
+    PlayerManager,
+    default_audio_factory,
+)
 from musicbot.storage import Storage
 from musicbot.ytdl import ExtractionError
 
@@ -24,9 +31,15 @@ class FakeVoice:
         self.paused = False
         self.disconnect_calls = 0
         self.moves = []
+        self.connected = True
         self._after = None
 
+    def is_connected(self):
+        return self.connected
+
     def play(self, source, *, after=None):
+        if not self.connected:
+            raise discord.ClientException("Not connected to voice.")
         assert self.source is None, "already playing"
         self.source = source
         self.paused = False
@@ -87,9 +100,12 @@ class FakeYtdl:
         self.failing: set[str] = set()
         self.related_calls: list[tuple[str, set[str]]] = []
         self.related_result: Track | None = None
+        self.on_stream = None  # optional hook run during resolution
 
     async def stream(self, track):
         self.stream_calls.append(track.title)
+        if self.on_stream is not None:
+            self.on_stream()
         if track.title in self.failing:
             raise ExtractionError(f"boom {track.title}")
         return StreamInfo(f"https://cdn.example/{track.title}", {}, track)
@@ -104,15 +120,25 @@ class FakeSource:
         self.stream = stream
         self.start = start
         self.volume = volume_pct / 100
+        self.cleaned_up = False
+
+    def cleanup(self):
+        self.cleaned_up = True
 
 
 class RecordingFactory:
     def __init__(self):
         self.calls: list[tuple[str, int, int]] = []
+        self.sources: list[FakeSource] = []
+        self.on_call = None  # optional hook run after building a source
 
     def __call__(self, stream, start, volume_pct):
         self.calls.append((stream.track.title, start, volume_pct))
-        return FakeSource(stream, start, volume_pct)
+        source = FakeSource(stream, start, volume_pct)
+        self.sources.append(source)
+        if self.on_call is not None:
+            self.on_call()
+        return source
 
 
 class FakeClock:
@@ -534,5 +560,112 @@ async def test_player_manager_creates_on_demand():
     storage.close()
 
 
-def test_default_audio_factory_is_importable():
-    assert callable(default_audio_factory)
+async def test_track_end_while_voice_disconnected_does_not_drain_queue(h):
+    await h.play(yt("a"), yt("b"), yt("c"))
+    h.voice.connected = False
+    h.voice.finish()
+    await settle()
+    assert h.ytdl.stream_calls == ["a"]
+    assert h.player.queue.current is None
+    assert [t.title for t in h.player.queue.upcoming] == ["b", "c"]
+    assert h.kinds == ["track_start", "track_error"]
+    assert h.events[1].track.title == "b"
+    assert h.events[1].message == VOICE_LOST_MESSAGE
+
+    h.voice.connected = True
+    await h.player.enqueue([yt("d")])
+    await settle()
+    assert h.player.queue.current.title == "b"
+    assert [t.title for t in h.player.queue.upcoming] == ["c", "d"]
+
+
+async def test_voice_lost_during_resolution_keeps_track(h):
+    await h.play(yt("a"), yt("b"), yt("c"))
+    voice = h.voice
+    h.ytdl.on_stream = lambda: setattr(voice, "connected", False)
+    h.voice.finish()
+    await settle()
+    assert h.ytdl.stream_calls == ["a", "b"]
+    assert [c[0] for c in h.factory.calls] == ["a"]  # no ffmpeg spawned for b
+    assert [t.title for t in h.player.queue.upcoming] == ["b", "c"]
+    assert h.kinds == ["track_start", "track_error"]
+    assert h.events[1].message == VOICE_LOST_MESSAGE
+
+
+async def test_play_raising_not_connected_keeps_track_and_cleans_up_source(h):
+    await h.play(yt("a"), yt("b"), yt("c"))
+    voice = h.voice
+    h.factory.on_call = lambda: setattr(voice, "connected", False)
+    h.voice.finish()
+    await settle()
+    assert h.ytdl.stream_calls == ["a", "b"]
+    assert h.factory.sources[-1].cleaned_up
+    assert [t.title for t in h.player.queue.upcoming] == ["b", "c"]
+    assert h.kinds == ["track_start", "track_error"]
+    assert h.events[1].message == VOICE_LOST_MESSAGE
+
+
+async def test_seek_rejected_when_voice_disconnected(h):
+    await h.play(yt("a", duration=200))
+    h.voice.connected = False
+    with pytest.raises(ValueError):
+        await h.player.seek(30)
+    assert h.voice.source is not None  # current source left alone
+
+
+class RecordingFFmpeg(discord.AudioSource):
+    instances: list["RecordingFFmpeg"] = []
+
+    def __init__(self, source, *, before_options=None, options=None):
+        self.source = source
+        self.before_options = before_options
+        self.options = options
+        RecordingFFmpeg.instances.append(self)
+
+    def read(self):
+        return b""
+
+
+@pytest.fixture
+def ffmpeg(monkeypatch):
+    RecordingFFmpeg.instances = []
+    monkeypatch.setattr(discord, "FFmpegPCMAudio", RecordingFFmpeg)
+    return RecordingFFmpeg.instances
+
+
+def stream_info(headers):
+    return StreamInfo("https://cdn.example/a.webm", headers, yt("a"))
+
+
+def test_default_audio_factory_without_offset_or_headers(ffmpeg):
+    audio = default_audio_factory(stream_info({}), 0, 80)
+    assert isinstance(audio, discord.PCMVolumeTransformer)
+    assert audio.volume == 0.8
+    rec = ffmpeg[-1]
+    assert audio.original is rec
+    assert rec.source == "https://cdn.example/a.webm"
+    assert rec.options == "-vn"
+    assert rec.before_options == "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+
+
+def test_default_audio_factory_with_offset_and_headers(ffmpeg):
+    headers = {"User-Agent": "Mozilla/5.0 (X11; Linux)", "Referer": "https://x.example/"}
+    audio = default_audio_factory(stream_info(headers), 90, 150)
+    assert audio.volume == 1.5
+    rec = ffmpeg[-1]
+    assert rec.options == "-vn"
+    args = shlex.split(rec.before_options)
+    assert args[:6] == [
+        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+    ]
+    assert args[args.index("-ss") + 1] == "90"
+    assert args[args.index("-headers") + 1] == (
+        "User-Agent: Mozilla/5.0 (X11; Linux)\r\nReferer: https://x.example/\r\n"
+    )
+
+
+def test_default_audio_factory_headers_without_offset(ffmpeg):
+    default_audio_factory(stream_info({"Cookie": "a=b; c='d'"}), 0, 100)
+    args = shlex.split(ffmpeg[-1].before_options)
+    assert "-ss" not in args
+    assert args[-2:] == ["-headers", "Cookie: a=b; c='d'\r\n"]
