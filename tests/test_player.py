@@ -101,12 +101,19 @@ class FakeYtdl:
         self.related_calls: list[tuple[str, set[str]]] = []
         self.related_result: Track | None = None
         self.on_stream = None  # optional hook run during resolution
+        self.blocked: dict[str, asyncio.Event] = {}  # titles whose resolution waits
+
+    def block(self, title: str) -> asyncio.Event:
+        self.blocked[title] = asyncio.Event()
+        return self.blocked[title]
 
     async def stream(self, track):
         self.stream_calls.append(track.title)
         if self.on_stream is not None:
             self.on_stream()
         await asyncio.sleep(0)  # let work scheduled by on_stream run mid-resolution
+        if track.title in self.blocked:
+            await self.blocked.pop(track.title).wait()
         if track.title in self.failing:
             raise ExtractionError(f"boom {track.title}")
         return StreamInfo(f"https://cdn.example/{track.title}", {}, track)
@@ -772,6 +779,74 @@ async def test_stop_during_resume_does_not_restart(h):
     assert h.factory.calls == [("a", 0, 100)]  # no ffmpeg spawned for the resume
     assert voice.source is None
     assert h.kinds == ["track_start", "disconnected"]
+
+
+async def test_skip_with_nothing_playing_returns_false(h):
+    assert await h.player.skip() is False
+    await h.connect()
+    assert await h.player.skip() is False
+
+
+async def test_skip_while_resolving_moves_to_next(h):
+    release = h.ytdl.block("a")
+    await h.play(yt("a"), yt("b"))
+    assert h.player.queue.current.title == "a"
+    assert h.kinds == []
+    assert await h.player.skip() is True
+    await settle()
+    assert h.player.queue.current.title == "b"
+    assert h.kinds == ["track_start"]
+    assert h.events[0].track.title == "b"
+    release.set()  # the abandoned resolution finishing must not play anything
+    await settle()
+    assert [c[0] for c in h.factory.calls] == ["b"]
+    assert h.voice.source.stream.track.title == "b"
+    assert h.kinds == ["track_start"]
+
+
+async def test_skip_while_resuming_moves_to_next(h):
+    await h.play(yt("a", duration=200), yt("b"))
+    release = h.ytdl.block("a")
+    h.end_early(30)
+    await settle()
+    assert h.ytdl.stream_calls == ["a", "a"]
+    assert await h.player.skip() is True
+    await settle()
+    assert h.player.queue.current.title == "b"
+    assert h.kinds == ["track_start", "track_start"]
+    release.set()
+    await settle()
+    assert [c[:2] for c in h.factory.calls] == [("a", 0), ("b", 0)]
+    assert h.voice.source.stream.track.title == "b"
+
+
+async def test_skip_while_resolving_under_loop_track_moves_on(h):
+    await h.play(yt("a"), yt("b"), yt("c"))
+    h.player.queue.loop = LoopMode.TRACK
+    h.ytdl.block("b")
+    await h.player.skip()  # skip a (playing) → b starts resolving
+    await settle()
+    assert h.player.queue.current.title == "b"
+    assert await h.player.skip() is True  # skip b while resolving
+    await settle()
+    assert h.player.queue.current.title == "c"
+    assert [e.track.title for e in h.events] == ["a", "c"]
+
+
+async def test_skip_while_resolving_last_track_tries_autoplay(h):
+    h.storage.set_autoplay(GUILD, True)
+    h.ytdl.related_result = yt("r")
+    await h.play(yt("a"))
+    h.ytdl.block("b")
+    await h.player.enqueue([yt("b")])
+    h.finish()
+    await settle()
+    assert h.player.queue.current.title == "b"
+    assert await h.player.skip() is True
+    await settle()
+    assert h.ytdl.related_calls == [("aaaaaaaaaaa", {"aaaaaaaaaaa"})]
+    assert h.player.queue.current.title == "r"
+    assert [e.track.title for e in h.events] == ["a", "r"]
 
 
 class RecordingFFmpeg(discord.AudioSource):

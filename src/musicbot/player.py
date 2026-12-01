@@ -91,6 +91,8 @@ class GuildPlayer:
         self._paused_at: float | None = None
         self._paused_total = 0.0
         self._resumes = 0  # premature-end resumes of the current track
+        # Runner task while it awaits ytdl.stream() for queue.current; skip cancels it.
+        self._resolving: asyncio.Task | None = None
 
     # --- state ---------------------------------------------------------------
 
@@ -131,10 +133,20 @@ class GuildPlayer:
             return added
 
     async def skip(self) -> bool:
-        if self.voice is None or self._source is None:
+        if self.voice is None:
             return False
-        self._skip_requested = True
-        self.voice.stop()
+        if self._source is not None:
+            self._skip_requested = True
+            self.voice.stop()
+            return True
+        resolving = self._resolving
+        if resolving is None or resolving.done() or self.queue.current is None:
+            return False
+        # The current track is still loading (or being resumed): abandon it.
+        # Cancelling stops the runner at its await, before anything is played.
+        self._resolving = None
+        resolving.cancel()
+        self._task = asyncio.create_task(self._run(skipped=True))
         return True
 
     def pause(self) -> bool:
@@ -315,7 +327,12 @@ class GuildPlayer:
         if not self._connected():
             raise _VoiceLost
         try:
-            stream = await self._ytdl.stream(track)
+            self._resolving = asyncio.current_task()
+            try:
+                stream = await self._ytdl.stream(track)
+            finally:
+                if self._resolving is asyncio.current_task():
+                    self._resolving = None
             if self.voice is None:
                 return True
             if not self._connected():

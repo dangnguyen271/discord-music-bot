@@ -69,11 +69,13 @@ class FakeProber:
         return item
 
 
-def src(script, clients=None, prober=None, clock=None):
+def src(script, clients=None, prober=None, clock=None, deadline=None):
     ex = FakeExtractor(script)
     clock = clock or FakeClock()
     sleeper = FakeSleeper(clock)
     kwargs = {} if clients is None else {"fallback_clients": clients}
+    if deadline is not None:
+        kwargs["deadline"] = deadline
     source = YtdlSource(
         ex, POT, prober=prober or FakeProber(), clock=clock, sleeper=sleeper, **kwargs
     )
@@ -343,3 +345,20 @@ async def test_stream_soundcloud_not_probed_or_delayed():
     assert prober.calls == []
     assert s.sleeper.calls == []
     assert len(ex.calls) == 1
+
+
+async def test_stream_times_out_overall():
+    slow = lambda: time.sleep(0.3) or yt_info(1)  # noqa: E731
+    s, ex = src([slow, yt_info(2)], deadline=0.05)
+    with pytest.raises(ExtractionError, match="Timed out loading 'Vid'"):
+        await s.stream(YT_TRACK)
+    assert len(ex.calls) == 1  # the chain stopped; no further attempts
+
+
+async def test_stream_probe_error_log_omits_details(caplog):
+    error = OSError("<urlopen error https://stream/1?sig=SECRET>")
+    s, _ = src([yt_info(1)], prober=FakeProber([error]))
+    await s.stream(YT_TRACK)
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("OSError" in m for m in messages)
+    assert not any("SECRET" in m or "https://stream/1" in m for m in messages)

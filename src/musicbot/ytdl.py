@@ -26,6 +26,8 @@ MAX_AVAILABILITY_WAIT = 20.0
 # stream is re-extracted, up to EXTRACT_ATTEMPTS times per YouTube client.
 REPROBE_DELAY = 2.0
 EXTRACT_ATTEMPTS = 2
+# Upper bound for one stream() call across the whole fallback chain.
+STREAM_DEADLINE = 60.0
 PROBE_TIMEOUT = 5.0
 _REJECTED_STATUSES = {403, 410}
 
@@ -141,6 +143,7 @@ class YtdlSource:
         prober: Prober = http_probe,
         clock: Callable[[], float] = time.time,
         sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        deadline: float = STREAM_DEADLINE,
     ) -> None:
         self._extractor = extractor
         self._pot_url = pot_url
@@ -148,6 +151,7 @@ class YtdlSource:
         self._prober = prober
         self._clock = clock
         self._sleep = sleeper
+        self._deadline = deadline
 
     def _opts(self, **extra) -> dict:
         opts = {
@@ -180,6 +184,13 @@ class YtdlSource:
         return [track]
 
     async def stream(self, track: Track) -> StreamInfo:
+        try:
+            async with asyncio.timeout(self._deadline):
+                return await self._stream(track)
+        except TimeoutError:
+            raise ExtractionError(f"Timed out loading '{track.title}'") from None
+
+    async def _stream(self, track: Track) -> StreamInfo:
         lazy = track.url is None
         is_youtube = lazy or track.source == "youtube"
         attempts: list[tuple[str, list[str] | None, str]] = []
@@ -249,7 +260,10 @@ class YtdlSource:
             return await asyncio.to_thread(self._prober, url, headers)
         except Exception as e:
             # Don't block playback on probe flakiness; ffmpeg gets to try the URL.
-            log.warning("Stream probe failed for %r, using the URL anyway: %r", track.title, e)
+            # Only the type is logged: urllib errors can embed the signed URL.
+            log.warning(
+                "Stream probe failed for %r, using the URL anyway: %s", track.title, type(e).__name__
+            )
             return None
 
     @staticmethod
