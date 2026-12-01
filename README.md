@@ -11,38 +11,51 @@ A personal Discord music bot for a few friends' servers. Plays YouTube, YouTube 
 4. For instant slash-command sync while developing: Discord **Settings → Advanced → Developer Mode**, right-click your server, **Copy Server ID**, and put it in `.env` as `DEV_GUILD_ID`. Leave it unset to sync globally.
 
 ### 2. Prerequisites
-- `ffmpeg` (`sudo apt install ffmpeg`)
-- Docker (`sudo apt install docker.io`) and your user in the `docker` group (`sudo usermod -aG docker $USER`, then log in again)
-- [uv](https://docs.astral.sh/uv/)
-- [deno](https://deno.com/) (used by yt-dlp to solve YouTube challenges)
+- Docker with the compose plugin (`sudo apt install docker.io docker-compose-v2`)
+- Your user in the `docker` group (`sudo usermod -aG docker $USER`, then log out and in again)
+- Docker starting on boot (`sudo systemctl enable docker`; usually already on)
+
+The image brings its own Python 3.13, ffmpeg, [deno](https://deno.com/) (used by yt-dlp for YouTube) and the PO-token provider runs as a second container, so nothing else is needed on the host. For running outside Docker (development) see below.
 
 ### 3. Install
 ```bash
 git clone <repo> ~/discord-music-bot && cd ~/discord-music-bot
 cp .env.example .env        # then fill in DISCORD_TOKEN (and DEV_GUILD_ID)
-uv sync
-deploy/bgutil.sh            # starts the PO-token provider container
+deploy/install.sh           # builds the image, starts the bot + bgutil, installs the update timer
+sudo loginctl enable-linger $USER   # run the update timer when logged out / after reboot
 ```
 
-`.env` options: `DISCORD_TOKEN` (required), `DEV_GUILD_ID`, `DB_PATH` (default `data/musicbot.db`), `POT_PROVIDER_URL` (default `http://127.0.0.1:4416`), `LOG_LEVEL` (default `INFO`).
+Stop any other instance of the bot using the same token first (a second instance breaks voice).
+`deploy/install.sh` also removes the old `musicbot.service` systemd unit if it is installed.
+
+`.env` options: `DISCORD_TOKEN` (required), `DEV_GUILD_ID`, `LOG_LEVEL` (default `INFO`). Under Docker, `DB_PATH` and `POT_PROVIDER_URL` are set by `docker-compose.yml` (the database is `data/musicbot.db` on the host) and the bot uses Vietnam time (`TZ=Asia/Ho_Chi_Minh`, for `/wrap`'s busiest day).
+
+**Data directory:** the bot runs as a non-root user with UID/GID 1000 and writes `./data`. `deploy/install.sh` creates `data/` as you; if your UID is not 1000 (`id -u`), add `APP_UID=<uid>` and `APP_GID=<gid>` to `.env` before building. If `data/` was created by root, fix it with `sudo chown -R $USER: data`.
 
 ## Run
 
-Foreground, for testing:
+The bot and bgutil run under Docker compose with `restart: unless-stopped`: they restart after a crash and come back after a reboot.
+
 ```bash
-uv run python -m musicbot
+docker compose up -d             # start (or apply a changed docker-compose.yml / .env)
+docker compose up -d --build     # rebuild and start; deploy/update.sh also fetches the newest yt-dlp
+docker compose logs -f bot       # follow logs
+docker compose restart bot       # restart the bot (leaves voice cleanly, panels are disabled)
+docker compose stop bot          # stop it (stays stopped across reboots until `docker compose up -d`)
+docker compose ps                # status
 ```
 
-As a service (starts on boot, restarts on failure):
+After changing the code, deploy with `deploy/update.sh` (it rebuilds with fresh yt-dlp and recreates the bot because its code changed).
+
+Outside Docker, for development (needs Python 3.13 via [uv](https://docs.astral.sh/uv/), ffmpeg, deno and a bgutil provider reachable at `POT_PROVIDER_URL`, e.g. `docker run -d --name bgutil-provider -p 127.0.0.1:4416:4416 brainicism/bgutil-ytdlp-pot-provider`):
 ```bash
-deploy/install.sh                                   # installs and enables the systemd user units
-systemctl --user start musicbot.service musicbot-update.timer
-sudo loginctl enable-linger $USER                   # keep running when logged out / after reboot
-journalctl --user -u musicbot -f                    # follow logs
+uv sync
+uv run --no-sync python -m musicbot
 ```
+Never run it while the Docker bot is up with the same token.
 
 ### Updating
-`musicbot-update.timer` runs `deploy/update.sh` daily at 05:00. It upgrades `yt-dlp`, `yt-dlp-ejs` and `bgutil-ytdlp-pot-provider`, pulls the bgutil image (recreating the container if it changed) and upgrades deno, then restarts the bot only if something changed. Run it by hand with `deploy/update.sh`; `deploy/update.sh --dry-run` only shows current versions.
+`musicbot-update.timer` (systemd user timer) runs `deploy/update.sh` daily at 05:00. It rebuilds the bot image from a fresh base image, upgrading only `yt-dlp`, `yt-dlp-ejs` and `bgutil-ytdlp-pot-provider`, and pulls the bgutil image (recreating that container if it changed). It recreates the bot only if the running container differs from the new image (those versions, Python, deno or the bot's code) and only if the bot is running; a stopped bot stays stopped. A failed build or pull leaves the running bot alone and exits non-zero; anything left pending is applied on the next run. Run it by hand with `deploy/update.sh`; `deploy/update.sh --dry-run` only shows what is running and what is in the image. Timer logs: `journalctl --user -u musicbot-update`. Deno, uv and the Python patch version are pinned in the `Dockerfile` (`DENO_VERSION`, `UV_VERSION`, `PYTHON_VERSION`).
 
 ## Commands
 | Command | What it does |
@@ -65,10 +78,11 @@ journalctl --user -u musicbot -f                    # follow logs
 The bot leaves after 1 minute alone in a channel, or after 10 minutes idle or paused.
 
 ## Troubleshooting
-- **YouTube "Sign in to confirm you're not a bot"**: check the bgutil container is running (`docker ps`; restart with `deploy/bgutil.sh`), then run `deploy/update.sh` to get the latest yt-dlp.
+- **YouTube "Sign in to confirm you're not a bot"**: check the bgutil container is running (`docker compose ps`; start it with `docker compose up -d`), then run `deploy/update.sh` to get the latest yt-dlp.
 - **Spotify links fail**: the bot parses Spotify's embed page, which is undocumented. Its format has probably changed and the parser in `src/musicbot/spotify.py` needs updating.
-- **Bot is "speaking" but nobody hears anything**: `davey` is pinned to `0.1.7` because `davey` 0.2.0 makes voice silent with `discord.py` 2.7.1. Do not upgrade `davey` or `discord.py` (the update script deliberately leaves them alone); reinstall with `uv sync` to restore the pin. After any change to either, verify audio is actually audible.
+- **Bot is "speaking" but nobody hears anything**: `davey` is pinned to `0.1.7` because `davey` 0.2.0 makes voice silent with `discord.py` 2.7.1. Do not upgrade `davey` or `discord.py` (the update script deliberately leaves them alone, and the image build fails if either one moved); rebuild with `docker compose build bot` (or `uv sync` outside Docker) to restore the pin. After any change to either, verify audio is actually audible.
 - **`docker: permission denied`**: your user is not in the `docker` group yet, or you have not logged in again since being added.
+- **`unable to open database file`**: the container user (UID 1000 by default) cannot write `data/`; see "Data directory" above.
 - **Slash commands missing**: with `DEV_GUILD_ID` unset, global sync can take a while; set it for instant sync in one server.
 
 ## Architecture
@@ -91,5 +105,6 @@ The bot leaves after 1 minute alone in a channel, or after 10 minutes idle or pa
 - `cogs/playlists.py`: `/playlist` command group
 - `cogs/donate.py`, `donate.py`: `/donate`, the donate text and the every-3-songs counter
 - `cogs/wrap.py`: `/wrap` command and hourly play-history pruning
-- `deploy/`: systemd units, install, update and bgutil scripts
+- `Dockerfile`, `docker-compose.yml`: the bot image and the bot + bgutil services
+- `deploy/`: install and update scripts, systemd user timer for the daily update
 - `docs/`: `SPEC.md` and `MANUAL_TEST.md`

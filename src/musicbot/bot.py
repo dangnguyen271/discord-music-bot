@@ -37,8 +37,8 @@ class MusicBot(commands.Bot):
             allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=False, private_channel=False),
         )
         self.settings = settings
-        self._closing = False
-        self._shutdown_task: asyncio.Task | None = None
+        self._shutdown_task: asyncio.Task | None = None  # SIGTERM-scheduled close()
+        self._close_task: asyncio.Task | None = None  # the one running shutdown
 
     def _request_shutdown(self) -> None:
         """SIGTERM handler: schedule close() once (Client.run only handles SIGINT)."""
@@ -77,9 +77,14 @@ class MusicBot(commands.Bot):
             await cog.on_player_event(event)
 
     async def close(self) -> None:
-        if self._closing:
-            return
-        self._closing = True
+        # Every caller (the SIGTERM task, Client.run's exit, ...) waits for the same
+        # shutdown, so none returns while it is still in progress. The shield keeps a
+        # cancelled caller from aborting it for the others.
+        if self._close_task is None:
+            self._close_task = asyncio.get_running_loop().create_task(self._close_once())
+        await asyncio.shield(self._close_task)
+
+    async def _close_once(self) -> None:
         for player in self.players.all() if hasattr(self, "players") else []:
             try:
                 await player.stop()

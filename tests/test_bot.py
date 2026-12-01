@@ -56,8 +56,40 @@ async def test_setup_hook_registers_sigterm(monkeypatch):
     registered = {}
     loop = asyncio.get_running_loop()
     monkeypatch.setattr(loop, "add_signal_handler", lambda sig, cb: registered.update({sig: cb}))
+    monkeypatch.setattr(bot, "wait_until_ready", asyncio.Event().wait)  # cog loops wait, never run
     try:
         await bot.setup_hook()
     except Exception:
         pass  # later setup (extensions, sync) needs a real connection
+    finally:
+        await bot.close()  # cancel the loaded cogs' tasks and close the HTTP session
     assert registered[signal.SIGTERM] == bot._request_shutdown
+
+
+async def test_second_close_waits_for_shutdown_in_progress():
+    bot = make_bot()
+    release = asyncio.Event()
+    stopped = []
+
+    class P:
+        guild_id = 1
+
+        async def stop(self):
+            await release.wait()
+            stopped.append(1)
+
+    class Players:
+        def all(self):
+            return [P()]
+
+    bot.players = Players()
+    first = asyncio.create_task(bot.close())
+    await asyncio.sleep(0)
+    second = asyncio.create_task(bot.close())
+    await asyncio.sleep(0.01)
+    assert not second.done()  # must not return while the first shutdown is still running
+
+    release.set()
+    await asyncio.wait_for(asyncio.gather(first, second), timeout=1)
+    assert stopped == [1]
+    assert bot.is_closed()

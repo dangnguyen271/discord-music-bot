@@ -12,12 +12,12 @@ YouTube Music, Spotify links, SoundCloud and direct audio URLs, controlled with 
 | Concern | Decision |
 |---|---|
 | Host | This Linux box (home IP), always on |
-| Process mgmt | systemd **user** service + `loginctl enable-linger`; auto-start on boot, restart on crash; logs via `journalctl --user -u musicbot` |
-| Language | Python **3.13**, managed by **uv** (project-pinned; system 3.14 untouched) |
+| Process mgmt | **Docker compose** (`docker-compose.yml`): services `bot` and `bgutil`, `restart: unless-stopped` (restart on crash, start on boot with the Docker daemon); logs via `docker compose logs bot` |
+| Language | Python **3.13**, managed by **uv** (project-pinned; in the image: `python:3.13.x-slim` + `uv sync --frozen`) |
 | Discord lib | `discord.py[voice]==2.7.1` (pulls `davey` for mandatory DAVE voice E2EE, `PyNaCl`) |
-| Extraction | `yt-dlp[default]` (includes `yt-dlp-ejs`) + **Deno ≥ 2.3** (JS runtime required by yt-dlp for YouTube) |
-| PO tokens | `bgutil-ytdlp-pot-provider` plugin + its server in **Docker**, bound to `127.0.0.1:4416` |
-| Audio | ffmpeg (system package) |
+| Extraction | `yt-dlp[default]` (includes `yt-dlp-ejs`) + **Deno ≥ 2.3** (JS runtime required by yt-dlp for YouTube; pinned in the `Dockerfile`) |
+| PO tokens | `bgutil-ytdlp-pot-provider` plugin + its server as the compose `bgutil` service (no published port; the bot reaches `http://bgutil:4416`) |
+| Audio | ffmpeg (Debian package in the image) |
 | Storage | SQLite file (`data/musicbot.db`), stdlib `sqlite3` |
 | Secrets | `.env` (git-ignored); `.env.example` committed |
 | VCS | git, pushed to a **private GitHub repo** |
@@ -138,11 +138,17 @@ If the last track wasn't a YouTube video or no candidate is found, stop normally
 
 ## 12. Operations
 
-- `systemd --user` units: `musicbot.service`; `musicbot-update.timer` daily **05:00** →
-  `deploy/update.sh`: upgrade `yt-dlp`, `yt-dlp-ejs`, `bgutil-ytdlp-pot-provider` in the uv env,
-  `docker pull` + recreate the bgutil container, and restart `musicbot.service` **only if any version changed**.
-- bgutil container: `--restart unless-stopped`, port bound to `127.0.0.1` only.
-- Logging: Python `logging` to stdout (journald), INFO default; `LOG_LEVEL` env override.
+- Docker compose runs the bot (non-root, `./data` mounted at `/app/data`, `TZ=Asia/Ho_Chi_Minh`,
+  `stop_grace_period: 30s`; SIGTERM → graceful close) and bgutil, both `restart: unless-stopped`.
+  `deploy/install.sh` builds, starts both and installs the update timer.
+- `systemd --user` timer `musicbot-update.timer` daily **05:00** → `deploy/update.sh`: rebuild the bot
+  image (`--pull`, upgrading only `yt-dlp`, `yt-dlp-ejs`, `bgutil-ytdlp-pot-provider`; never `davey` /
+  `discord.py`, the build fails if they moved), `docker compose pull bgutil` + `up -d` (recreated only if
+  its image changed), and recreate the bot **only if it is running and differs from the new image**
+  (those versions, Python, Deno or code). Failed build/pull: running bot untouched, non-zero exit;
+  pending changes are applied on the next run.
+- Logging: Python `logging` to stdout (Docker `json-file` log driver, 10 MB × 3), INFO default;
+  `LOG_LEVEL` env override.
 - Slash commands: synced to `DEV_GUILD_ID` when set (instant), globally otherwise.
 
 ## 13. Configuration (`.env`)
@@ -151,8 +157,8 @@ If the last track wasn't a YouTube video or no candidate is found, stop normally
 |---|---|---|
 | `DISCORD_TOKEN` | yes | — |
 | `DEV_GUILD_ID` | no | unset (global sync) |
-| `DB_PATH` | no | `data/musicbot.db` |
-| `POT_PROVIDER_URL` | no | `http://127.0.0.1:4416` |
+| `DB_PATH` | no | `data/musicbot.db` (compose sets `/app/data/musicbot.db`) |
+| `POT_PROVIDER_URL` | no | `http://127.0.0.1:4416` (compose sets `http://bgutil:4416`) |
 | `LOG_LEVEL` | no | `INFO` |
 
 ## 14. Testing
@@ -164,7 +170,7 @@ If the last track wasn't a YouTube video or no candidate is found, stop normally
 ## 15. Manual steps (owner)
 
 1. Discord Developer Portal: create application + bot, copy token, invite with scopes `bot applications.commands`, perms Connect, Speak, Send Messages, Embed Links, View Channel.
-2. `sudo apt install ffmpeg` and install Docker (+ add user to `docker` group).
+2. Install Docker + compose (`docker.io docker-compose-v2`), add user to `docker` group, `systemctl enable docker`.
 3. Create a private GitHub repo.
 
 ## 16. Known risks
@@ -197,7 +203,7 @@ If the last track wasn't a YouTube video or no candidate is found, stop normally
 - **`/wrap [user]`** (guild only, no voice requirement): public embed "🎧 Weekly wrap — <server name>"
   (or "— <member display name>" with `user`, counting only that member's requests) over the last
   7 days, with fields: Plays & listening time ("42 plays · 2h 13m"), Top songs (5), Top artists (5),
-  Top listeners (3, mentions; server view only), Busiest day (local weekday of the bot host).
+  Top listeners (3, mentions; server view only), Busiest day (weekday in Vietnam time: the bot container runs with `TZ=Asia/Ho_Chi_Minh`).
   Rankings: most plays first, ties to the most recently played; songs grouped by song key and shown
   with their latest title; titles cut to 60 characters. Empty week → ephemeral
   "No plays recorded in the last 7 days yet." (with `user`: "No plays requested by <display name> in

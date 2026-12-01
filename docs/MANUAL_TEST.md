@@ -63,10 +63,13 @@ Run in a private test server first, then once in the real server. Join a voice c
 - [ ] A playlist containing an unavailable/private video skips it and continues with the rest
 
 ## Operations
-- [ ] `kill -9` of the bot process: systemd restarts it within seconds
-- [ ] Reboot: the bot comes back online by itself (linger enabled)
+- [ ] `docker kill musicbot-bot-1` (or the bot crashing): Docker restarts it within seconds
+- [ ] `docker compose restart bot` → bot leaves voice, panel buttons disabled, and comes back online
+- [ ] Reboot: the bot comes back online by itself (Docker enabled at boot)
 - [ ] `systemctl --user list-timers` shows `musicbot-update.timer`
-- [ ] `deploy/update.sh --dry-run` prints versions and exits 0
+- [ ] `deploy/update.sh --dry-run` prints the running and image versions and exits 0
+- [ ] `deploy/update.sh` with nothing new: "bot is up to date; not restarting it"
+- [ ] `/wrap` busiest day follows Vietnam time (`docker compose exec bot date` shows `+07`)
 - [ ] After any davey / discord.py change: verify audio is actually audible (the bot showing "speaking" is not enough)
 
 ## Donate

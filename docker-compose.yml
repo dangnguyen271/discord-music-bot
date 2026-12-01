@@ -1,0 +1,38 @@
+# Runs the bot and its PO-token provider. Start with deploy/install.sh (first time) or
+# `docker compose up -d`; deploy/update.sh rebuilds daily and recreates the bot only when
+# its code or yt-dlp versions changed.
+name: musicbot
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
+services:
+  bot:
+    build:
+      context: .
+      args:
+        APP_UID: ${APP_UID:-1000}
+        APP_GID: ${APP_GID:-1000}
+    image: musicbot-bot:latest
+    env_file: .env
+    environment:
+      POT_PROVIDER_URL: http://bgutil:4416
+      DB_PATH: /app/data/musicbot.db
+      TZ: Asia/Ho_Chi_Minh
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      - bgutil
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    logging: *logging
+
+  bgutil:
+    image: brainicism/bgutil-ytdlp-pot-provider
+    restart: unless-stopped
+    # No published port: only the bot reaches it, over the compose network.
+    logging: *logging

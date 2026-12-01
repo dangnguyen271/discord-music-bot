@@ -1,5 +1,7 @@
 [Unit]
-Description=Update yt-dlp, bgutil and deno for the music bot
+Description=Rebuild the music bot image with fresh yt-dlp and update bgutil
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=oneshot
