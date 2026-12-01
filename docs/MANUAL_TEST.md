@@ -68,3 +68,9 @@ Run in a private test server first, then once in the real server. Join a voice c
 - [ ] `systemctl --user list-timers` shows `musicbot-update.timer`
 - [ ] `deploy/update.sh --dry-run` prints versions and exits 0
 - [ ] After any davey / discord.py change: verify audio is actually audible (the bot showing "speaking" is not enough)
+
+## Donate
+- [ ] `/donate` replies publicly with the three-line donate text (Vietnamese diacritics intact)
+- [ ] Play 3 songs (any source, autoplay included): the donate text is posted in the music channel when the 3rd starts, and again at the 6th
+- [ ] A song resumed after a dropped stream does not count as a new song
+- [ ] After the bot leaves the voice channel and rejoins, the count starts again from 0

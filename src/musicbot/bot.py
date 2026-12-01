@@ -60,6 +60,7 @@ class MusicBot(commands.Bot):
         await self.load_extension("musicbot.cogs.music")
         await self.load_extension("musicbot.cogs.playlists")
         await self.load_extension("musicbot.cogs.wrap")
+        await self.load_extension("musicbot.cogs.donate")  # after music: subscribes to its events
         self.add_view(PanelView.persistent(self.get_cog("Music")))
 
         if self.settings.dev_guild_id is not None:

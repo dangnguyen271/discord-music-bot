@@ -60,6 +60,7 @@ journalctl --user -u musicbot -f                    # follow logs
 | `/autoplay <on/off>` | Keep playing related tracks when the queue ends |
 | `/playlist save\|load\|list\|show\|delete` | Shared saved playlists per server |
 | `/wrap [user]` | Top songs, artists and listeners of the last 7 days (server or one member) |
+| `/donate` | Show the donation details (also posted automatically after every 3rd song) |
 
 The bot leaves after 1 minute alone in a channel, or after 10 minutes idle or paused.
 
@@ -88,6 +89,7 @@ The bot leaves after 1 minute alone in a channel, or after 10 minutes idle or pa
 - `cogs/music.py`: playback slash commands and panel controls
 - `cogs/panel_manager.py`: posting/editing the panel and fetching its suggestions
 - `cogs/playlists.py`: `/playlist` command group
+- `cogs/donate.py`, `donate.py`: `/donate`, the donate text and the every-3-songs counter
 - `cogs/wrap.py`: `/wrap` command and hourly play-history pruning
 - `deploy/`: systemd units, install, update and bgutil scripts
 - `docs/`: `SPEC.md` and `MANUAL_TEST.md`

@@ -1,0 +1,61 @@
+"""/donate, plus the same message after every 3rd song start in a server."""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from musicbot.donate import DONATE_TEXT, DonateCounter
+from musicbot.player import PlayerEvent
+
+if TYPE_CHECKING:
+    from musicbot.bot import MusicBot
+
+log = logging.getLogger(__name__)
+
+
+class DonateCog(commands.Cog, name="Donate"):
+    def __init__(self, bot: MusicBot) -> None:
+        self.bot = bot
+        self._counters: dict[int, DonateCounter] = {}
+        self._warned: set[int] = set()
+
+    async def cog_load(self) -> None:
+        self.bot.get_cog("Music").event_hooks.append(self.on_player_event)
+
+    async def cog_unload(self) -> None:
+        music = self.bot.get_cog("Music")
+        if music is not None and self.on_player_event in music.event_hooks:
+            music.event_hooks.remove(self.on_player_event)
+
+    async def on_player_event(self, event: PlayerEvent) -> None:
+        if event.kind == "disconnected":
+            self._counters.pop(event.guild_id, None)
+        elif event.kind == "track_start":
+            counter = self._counters.setdefault(event.guild_id, DonateCounter())
+            if counter.on_track_start():
+                await self._post(event.guild_id)
+
+    async def _post(self, guild_id: int) -> None:
+        player = self.bot.players.get(guild_id)
+        if player.text_channel_id is None:
+            return
+        try:
+            await self.bot.get_cog("Music").panel.channel(player).send(DONATE_TEXT)
+        except (discord.NotFound, discord.Forbidden) as e:
+            if guild_id not in self._warned:
+                self._warned.add(guild_id)
+                log.warning("Can't post the donate message in channel %s (guild %s): %s", player.text_channel_id, guild_id, e)
+
+    @app_commands.command(description="Support the bot")
+    @app_commands.guild_only()
+    async def donate(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_message(DONATE_TEXT)
+
+
+async def setup(bot: MusicBot) -> None:
+    await bot.add_cog(DonateCog(bot))

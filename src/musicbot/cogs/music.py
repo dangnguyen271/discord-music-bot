@@ -62,6 +62,8 @@ class MusicCog(commands.Cog, name="Music"):
     def __init__(self, bot: MusicBot) -> None:
         self.bot = bot
         self._idle: dict[int, IdleTracker] = {}
+        # Other cogs subscribe here to see every player event (after the built-in handling).
+        self.event_hooks: list[Callable[[PlayerEvent], Awaitable[None]]] = []
         self.panel = PanelManager(bot, self)
 
     async def cog_load(self) -> None:
@@ -184,6 +186,11 @@ class MusicCog(commands.Cog, name="Music"):
             await self._handle_event(event)
         except Exception:
             log.exception("Failed to handle %s event in guild %s", event.kind, event.guild_id)
+        for hook in self.event_hooks:
+            try:
+                await hook(event)
+            except Exception:
+                log.exception("Event hook failed on %s event in guild %s", event.kind, event.guild_id)
 
     async def _handle_event(self, event: PlayerEvent) -> None:
         player = self.bot.players.get(event.guild_id)
