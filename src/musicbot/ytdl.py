@@ -2,6 +2,9 @@
 
 import asyncio
 import logging
+import urllib.error
+import urllib.request
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Protocol
 
@@ -14,6 +17,13 @@ log = logging.getLogger(__name__)
 
 # player_client lists tried in order; [] means yt-dlp's default.
 FALLBACK_CLIENTS: list[list[str]] = [[], ["tv"], ["web_safari"]]
+
+# Attempts per YouTube client when the extracted stream URL is refused (403/410).
+# Stream URLs are bound to the extracting IP; with alternating egress IPs a
+# fresh extraction usually yields a URL that works.
+PROBE_ATTEMPTS = 3
+PROBE_TIMEOUT = 5.0
+_REJECTED_STATUSES = {403, 410}
 
 _BAD_TITLES = {"[Private video]", "[Deleted video]"}
 _OK_AVAILABILITY = {"public", "unlisted"}
@@ -37,6 +47,20 @@ class YtDlpExtractor:
         if not isinstance(info, dict):
             raise ExtractionError(f"No information returned for {url}")
         return info
+
+
+Prober = Callable[[str, dict[str, str]], int]
+"""Blocking check of a stream URL: returns the HTTP status of a small ranged GET."""
+
+
+def http_probe(url: str, headers: dict[str, str]) -> int:
+    request = urllib.request.Request(url, headers={**headers, "Range": "bytes=0-1023"})
+    try:
+        with urllib.request.urlopen(request, timeout=PROBE_TIMEOUT) as response:
+            return response.status
+    except urllib.error.HTTPError as e:
+        e.close()
+        return e.code
 
 
 def _source(info: dict, default: str = "direct") -> str:
@@ -98,10 +122,12 @@ class YtdlSource:
         extractor: Extractor,
         pot_url: str,
         fallback_clients: list[list[str]] = FALLBACK_CLIENTS,
+        prober: Prober = http_probe,
     ) -> None:
         self._extractor = extractor
         self._pot_url = pot_url
         self._fallback_clients = fallback_clients
+        self._prober = prober
 
     def _opts(self, **extra) -> dict:
         opts = {
@@ -151,21 +177,43 @@ class YtdlSource:
             if clients:
                 args["youtube"] = {"player_client": clients}
             opts = self._opts(format="bestaudio/best", noplaylist=True, extractor_args=args)
-            try:
-                info = await self._extract(target, opts)
-                if info.get("entries"):
-                    info = next(iter(info["entries"]))
-                if not info or not info.get("url"):
-                    raise ExtractionError("no stream url in result")
-            except ExtractionError as e:
-                log.warning("Stream attempt failed for %r (clients=%s): %s", track.title, clients, e)
-                continue
-            return StreamInfo(
-                stream_url=info["url"],
-                http_headers=info.get("http_headers", {}),
-                track=self._refresh(track, info, source),
-            )
+            tries = PROBE_ATTEMPTS if source == "youtube" else 1
+            for attempt in range(1, tries + 1):
+                try:
+                    info = await self._extract(target, opts)
+                    if info.get("entries"):
+                        info = next(iter(info["entries"]))
+                    if not info or not info.get("url"):
+                        raise ExtractionError("no stream url in result")
+                except ExtractionError as e:
+                    log.warning("Stream attempt failed for %r (clients=%s): %s", track.title, clients, e)
+                    break
+                headers = info.get("http_headers", {})
+                if source == "youtube":
+                    status = await self._probe(info["url"], headers, track)
+                    if status in _REJECTED_STATUSES:
+                        log.warning(
+                            "Stream URL for %r (video %s) refused with HTTP %d "
+                            "(attempt %d/%d, clients=%s)",
+                            info.get("title") or track.title, info.get("id") or track.video_id,
+                            status, attempt, tries, clients,
+                        )
+                        continue
+                return StreamInfo(
+                    stream_url=info["url"],
+                    http_headers=headers,
+                    track=self._refresh(track, info, source),
+                )
         raise ExtractionError(f"Could not get a stream for '{track.title}'")
+
+    async def _probe(self, url: str, headers: dict[str, str], track: Track) -> int | None:
+        """HTTP status of a ranged GET on `url`, or None if the probe itself failed."""
+        try:
+            return await asyncio.to_thread(self._prober, url, headers)
+        except Exception as e:
+            # Don't block playback on probe flakiness; ffmpeg gets to try the URL.
+            log.warning("Stream probe failed for %r, using the URL anyway: %r", track.title, e)
+            return None
 
     @staticmethod
     def _refresh(track: Track, info: dict, source: str) -> Track:

@@ -29,10 +29,41 @@ def entry(i, **kw):
     return d
 
 
-def src(script, clients=None):
+class FakeProber:
+    """Returns scripted HTTP statuses (or raises scripted errors); 206 once exhausted."""
+
+    def __init__(self, script=()):
+        self.script = list(script)
+        self.calls: list[tuple[str, dict]] = []
+
+    def __call__(self, url, headers):
+        self.calls.append((url, headers))
+        item = self.script.pop(0) if self.script else 206
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def src(script, clients=None, prober=None):
     ex = FakeExtractor(script)
     kwargs = {} if clients is None else {"fallback_clients": clients}
-    return YtdlSource(ex, POT, **kwargs), ex
+    return YtdlSource(ex, POT, prober=prober or FakeProber(), **kwargs), ex
+
+
+def yt_info(n=1, **kw):
+    d = {
+        "id": "aaaaaaaaaaa",
+        "url": f"https://stream/{n}",
+        "http_headers": {"User-Agent": "UA"},
+        "title": "Vid",
+        "webpage_url": "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+        "extractor_key": "Youtube",
+    }
+    d.update(kw)
+    return d
+
+
+YT_TRACK = Track(title="Vid", url="https://www.youtube.com/watch?v=aaaaaaaaaaa")
 
 
 async def test_search_maps_entries():
@@ -155,3 +186,77 @@ async def test_related_skips_excluded():
 async def test_related_none_on_error():
     s, _ = src([ExtractionError("x")])
     assert await s.related("aaaaaaaaaaa", set()) is None
+
+
+async def test_stream_reextracts_on_probe_403(caplog):
+    prober = FakeProber([403, 206])
+    s, ex = src([yt_info(1), yt_info(2)], prober=prober)
+    info = await s.stream(YT_TRACK)
+    assert info.stream_url == "https://stream/2"
+    assert len(ex.calls) == 2
+    yt_clients = [o["extractor_args"].get("youtube") for _, o in ex.calls]
+    assert yt_clients == [None, None]  # retried with the same (default) client
+    assert prober.calls == [
+        ("https://stream/1", {"User-Agent": "UA"}),
+        ("https://stream/2", {"User-Agent": "UA"}),
+    ]
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "403" in message and "attempt 1" in message and "aaaaaaaaaaa" in message
+    assert "https://stream/1" not in message
+
+
+async def test_stream_probe_410_also_reextracts():
+    s, ex = src([yt_info(1), yt_info(2)], prober=FakeProber([410, 206]))
+    info = await s.stream(YT_TRACK)
+    assert info.stream_url == "https://stream/2"
+    assert len(ex.calls) == 2
+
+
+async def test_stream_probe_403_exhausts_then_falls_back():
+    prober = FakeProber([403, 403, 403, 206])
+    s, ex = src([yt_info(n) for n in range(1, 5)], prober=prober)
+    info = await s.stream(YT_TRACK)
+    assert info.stream_url == "https://stream/4"
+    yt_clients = [o["extractor_args"].get("youtube", {}).get("player_client") for _, o in ex.calls]
+    assert yt_clients == [None, None, None, ["tv"]]
+    assert len(prober.calls) == 4
+
+
+async def test_stream_probe_403_everywhere_falls_back_to_soundcloud():
+    prober = FakeProber([403] * 9)
+    sc = {"url": "https://sc/stream", "title": "SC"}
+    s, ex = src([yt_info(n) for n in range(9)] + [{"entries": [sc]}], prober=prober)
+    info = await s.stream(YT_TRACK)
+    assert len(ex.calls) == 10
+    assert ex.calls[9][0].startswith("scsearch1:")
+    assert info.track.source == "soundcloud"
+    assert info.stream_url == "https://sc/stream"
+    assert len(prober.calls) == 9  # the SoundCloud URL is not probed
+
+
+async def test_stream_probe_network_error_accepts_url(caplog):
+    prober = FakeProber([TimeoutError("timed out")])
+    s, ex = src([yt_info(1)], prober=prober)
+    info = await s.stream(YT_TRACK)
+    assert info.stream_url == "https://stream/1"
+    assert len(ex.calls) == 1
+    assert any(r.levelname == "WARNING" and "probe" in r.getMessage() for r in caplog.records)
+
+
+async def test_stream_lazy_track_reextracts_on_probe_403():
+    prober = FakeProber([403, 206])
+    s, ex = src([{"entries": [yt_info(1)]}, {"entries": [yt_info(2)]}], prober=prober)
+    info = await s.stream(Track(title="b", url=None, query="a - b"))
+    assert [c[0] for c in ex.calls] == ["ytsearch1:a - b", "ytsearch1:a - b"]
+    assert info.stream_url == "https://stream/2"
+
+
+async def test_stream_soundcloud_not_probed():
+    prober = FakeProber([403])
+    s, ex = src([{"url": "https://sc/stream", "title": "S"}], prober=prober)
+    info = await s.stream(Track(title="S", url="https://soundcloud.com/a/b", source="soundcloud"))
+    assert info.stream_url == "https://sc/stream"
+    assert prober.calls == []
+    assert len(ex.calls) == 1

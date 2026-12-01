@@ -20,6 +20,10 @@ log = logging.getLogger(__name__)
 HISTORY_SIZE = 50
 MAX_VOLUME = 150
 VOICE_LOST_MESSAGE = "Lost voice connection — use /play to resume"
+# A source that ends on its own more than this many seconds before the track's
+# duration died early (e.g. ffmpeg got a 403) and is resumed where it stopped.
+PREMATURE_END_SLACK = 5
+MAX_RESUMES = 3
 
 
 class _VoiceLost(Exception):
@@ -86,6 +90,7 @@ class GuildPlayer:
         self._started_at = 0.0
         self._paused_at: float | None = None
         self._paused_total = 0.0
+        self._resumes = 0  # premature-end resumes of the current track
 
     # --- state ---------------------------------------------------------------
 
@@ -213,10 +218,44 @@ class GuildPlayer:
         if generation != self._generation:
             return
         skipped = self._skip_requested
+        position = self.position
         self._skip_requested = False
         self._source = None
         self._stream = None
-        self._task = asyncio.create_task(self._after_track(error, skipped))
+        track = self.queue.current
+        if error is None and not skipped and self._ended_early(track, position):
+            self._task = asyncio.create_task(self._recover(track, position))
+        else:
+            self._task = asyncio.create_task(self._after_track(error, skipped))
+
+    @staticmethod
+    def _ended_early(track: Track | None, position: int) -> bool:
+        if track is None or track.is_live or track.duration is None:
+            return False
+        return position < track.duration - PREMATURE_END_SLACK
+
+    async def _recover(self, track: Track, position: int) -> None:
+        """Resume `track` at `position` with a fresh stream URL after it died early."""
+        if self._resumes >= MAX_RESUMES:
+            await self._emit(
+                "track_error", track, f"Playback kept failing for **{track.title}**, skipping"
+            )
+            self.queue.current = None
+            await self._run()
+            return
+        self._resumes += 1
+        log.warning(
+            "%r ended early at %ss of %ss in guild %s; resuming (%d/%d)",
+            track.title, position, track.duration, self.guild_id, self._resumes, MAX_RESUMES,
+        )
+        try:
+            started = await self._start(track, resume_at=position)
+        except _VoiceLost:
+            await self._park(track)
+            return
+        if not started:
+            self.queue.current = None  # drop the failed track (see _after_track)
+            await self._run()
 
     async def _after_track(self, error: Exception | None, skipped: bool) -> None:
         if error is not None:
@@ -264,8 +303,11 @@ class GuildPlayer:
     def _connected(self) -> bool:
         return self.voice is not None and self.voice.is_connected()
 
-    async def _start(self, track: Track) -> bool:
+    async def _start(self, track: Track, *, resume_at: int | None = None) -> bool:
         """Resolve and play `track`. Returns False if it failed (error emitted).
+
+        With `resume_at`, playback continues the current track from that
+        position: no track_start is emitted and the resume budget is kept.
 
         Raises _VoiceLost, before consuming anything else, when the voice
         client is not connected: retrying the next tracks would fail the same way.
@@ -278,9 +320,10 @@ class GuildPlayer:
                 return True
             if not self._connected():
                 raise _VoiceLost
-            source = self._audio_factory(stream, 0, self._volume())
+            start = resume_at or 0
+            source = self._audio_factory(stream, start, self._volume())
             try:
-                self._play(source, start=0)
+                self._play(source, start=start)
             except discord.ClientException:
                 if self._connected():
                     raise
@@ -298,6 +341,9 @@ class GuildPlayer:
             self._stream = None
             await self._emit("track_error", track, str(e))
             return False
+        if resume_at is not None:
+            return True
+        self._resumes = 0
         if stream.track.video_id is not None:
             self.history.append(stream.track.video_id)
         await self._emit("track_start", stream.track)
