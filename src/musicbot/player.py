@@ -217,17 +217,26 @@ class GuildPlayer:
             self.queue.current = None  # drop it so no loop mode retries it forever
             await self._run()
         else:
-            await self._run(skipped=skipped, natural=not skipped)
+            await self._run(skipped=skipped)
 
-    async def _run(self, *, skipped: bool = False, natural: bool = False) -> None:
-        """Advance until a track is playing or the queue is exhausted."""
+    async def _run(self, *, skipped: bool = False) -> None:
+        """Advance until a track is playing or the queue is exhausted.
+
+        When the queue empties, autoplay is tried at most once per run, so an
+        autoplayed track that fails to start ends the run instead of looping.
+        Teardown (stop / voice lost) clears `voice` and cancels this task, so
+        it never autoplays.
+        """
+        autoplay_tried = False
         while self.voice is not None:
             track = self.queue.advance(skipped=skipped)
             skipped = False
             if track is None:
-                if natural:
-                    natural = False
+                if not autoplay_tried:
+                    autoplay_tried = True
                     candidate = await self._autoplay_candidate()
+                    if self.voice is None:
+                        return
                     if candidate is not None and len(self.queue) == 0:
                         self.queue.add([candidate])
                     if len(self.queue):
@@ -236,7 +245,6 @@ class GuildPlayer:
                 if len(self.queue):  # something was enqueued while we were emitting
                     continue
                 return
-            natural = False
             if await self._start(track):
                 return
             self.queue.current = None  # drop the failed track (see _after_track)

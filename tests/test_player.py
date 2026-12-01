@@ -261,14 +261,48 @@ async def test_autoplay_without_candidate_emits_queue_end(h):
     assert h.kinds == ["track_start", "queue_end"]
 
 
-async def test_autoplay_only_after_natural_end(h):
+async def test_skip_on_last_track_with_autoplay_enqueues_related(h):
     h.storage.set_autoplay(GUILD, True)
     h.ytdl.related_result = yt("r")
     await h.play(yt("a"))
     await h.player.skip()
     await settle()
+    assert h.ytdl.related_calls == [("aaaaaaaaaaa", {"aaaaaaaaaaa"})]
+    assert h.kinds == ["track_start", "track_start"]
+    assert h.player.queue.current.title == "r"
+
+
+async def test_failed_last_track_with_autoplay_enqueues_related(h):
+    h.storage.set_autoplay(GUILD, True)
+    h.ytdl.related_result = yt("r")
+    await h.play(yt("a"), yt("b"))
+    h.ytdl.failing.add("b")
+    h.voice.finish()
+    await settle()
+    assert h.kinds == ["track_start", "track_error", "track_start"]
+    assert h.player.queue.current.title == "r"
+
+
+async def test_failing_autoplay_track_does_not_loop(h):
+    h.storage.set_autoplay(GUILD, True)
+    h.ytdl.related_result = yt("r")
+    h.ytdl.failing.add("r")
+    await h.play(yt("a"))
+    await h.player.skip()
+    await settle()
+    assert len(h.ytdl.related_calls) == 1
+    assert h.ytdl.stream_calls == ["a", "r"]
+    assert h.kinds == ["track_start", "track_error", "queue_end"]
+
+
+async def test_voice_lost_never_autoplays(h):
+    h.storage.set_autoplay(GUILD, True)
+    h.ytdl.related_result = yt("r")
+    await h.play(yt("a"))
+    await h.player.on_voice_lost()
+    await settle()
     assert h.ytdl.related_calls == []
-    assert h.kinds == ["track_start", "queue_end"]
+    assert h.kinds == ["track_start", "disconnected"]
 
 
 async def test_seek_replays_current_with_offset(h):
