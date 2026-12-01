@@ -43,6 +43,7 @@ class MusicBot(commands.Bot):
         self.players = PlayerManager(self.ytdl, self.storage, on_event=self._on_player_event)
 
         await self.load_extension("musicbot.cogs.music")
+        await self.load_extension("musicbot.cogs.playlists")
         self.add_view(PanelView(self.get_cog("Music")))
 
         if self.settings.dev_guild_id is not None:
