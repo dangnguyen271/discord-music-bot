@@ -104,6 +104,7 @@ class FakeYtdl:
         self.related_result: Track | None = None
         self.on_stream = None  # optional hook run during resolution
         self.blocked: dict[str, asyncio.Event] = {}  # titles whose resolution waits
+        self.refreshed: dict[str, Track] = {}  # title -> track the stream resolves to
 
     def block(self, title: str) -> asyncio.Event:
         self.blocked[title] = asyncio.Event()
@@ -118,7 +119,7 @@ class FakeYtdl:
             await self.blocked.pop(track.title).wait()
         if track.title in self.failing:
             raise ExtractionError(f"boom {track.title}")
-        return StreamInfo(f"https://cdn.example/{track.title}", {}, track)
+        return StreamInfo(f"https://cdn.example/{track.title}", {}, self.refreshed.get(track.title, track))
 
     async def related(self, video_id, exclude):
         self.related_calls.append((video_id, set(exclude)))
@@ -159,6 +160,9 @@ class FakeClock:
         return self.now
 
 
+WALL_START = 1_700_000_000.0
+
+
 class Harness:
     def __init__(self):
         self.ytdl = FakeYtdl()
@@ -167,6 +171,8 @@ class Harness:
         self.handler_error: Exception | None = None
         self.factory = RecordingFactory()
         self.clock = FakeClock()
+        self.wall = FakeClock()
+        self.wall.now = WALL_START
         self.channel = FakeChannel()
         self.player = GuildPlayer(
             GUILD,
@@ -175,6 +181,7 @@ class Harness:
             self.on_event,
             audio_factory=self.factory,
             clock=self.clock,
+            wall_clock=self.wall,
         )
 
     async def on_event(self, event):
@@ -948,3 +955,177 @@ async def test_stop_clears_suggestions(h):
     h.player.suggestions = [yt("x")]
     await h.player.stop()
     assert h.player.suggestions == []
+
+
+# --- play counting (/wrap) ------------------------------------------------
+
+
+def recorded(h):
+    """(title, listened, requester_id, artist, played_at) of every recorded play."""
+    return h.storage._conn.execute(
+        "SELECT title, listened, requester_id, artist, played_at FROM plays ORDER BY id"
+    ).fetchall()
+
+
+async def test_play_counted_once_when_track_ends_naturally(h):
+    await h.play(yt("a", duration=200, uploader="Up", requester_id=7), yt("b"))
+    h.wall.now += 500  # the play is dated when it started
+    h.finish()
+    await settle()
+    assert recorded(h) == [("a", 200, 7, "Up", WALL_START)]
+
+
+async def test_skip_before_30s_not_counted(h):
+    await h.play(yt("a"), yt("b"))
+    h.clock.now += 29
+    await h.player.skip()
+    await settle()
+    assert h.player.queue.current.title == "b"
+    assert recorded(h) == []
+
+
+async def test_skip_after_30s_counts_listened_time(h):
+    await h.play(yt("a"), yt("b"))
+    h.clock.now += 45
+    await h.player.skip()
+    await settle()
+    assert [(r[0], r[1]) for r in recorded(h)] == [("a", 45)]
+
+
+async def test_stop_after_30s_counts(h):
+    await h.play(yt("a"))
+    h.clock.now += 31
+    await h.player.stop()
+    assert [(r[0], r[1]) for r in recorded(h)] == [("a", 31)]
+
+
+async def test_stop_before_30s_not_counted(h):
+    await h.play(yt("a"))
+    h.clock.now += 10
+    await h.player.stop()
+    await h.player.stop()
+    assert recorded(h) == []
+
+
+async def test_voice_lost_after_30s_counts(h):
+    await h.play(yt("a"))
+    h.clock.now += 40
+    await h.player.on_voice_lost()
+    assert [(r[0], r[1]) for r in recorded(h)] == [("a", 40)]
+
+
+async def test_paused_time_not_counted(h):
+    await h.play(yt("a"), yt("b"))
+    h.clock.now += 20
+    h.player.pause()
+    h.clock.now += 100
+    h.player.resume()
+    h.clock.now += 5
+    await h.player.skip()
+    await settle()
+    assert recorded(h) == []
+
+
+async def test_premature_end_resume_counts_once(h):
+    await h.play(yt("a", duration=200), yt("b"))
+    h.end_early(40)
+    await settle()
+    assert recorded(h) == []  # still the same play
+    h.finish()
+    await settle()
+    assert h.player.queue.current.title == "b"
+    assert [(r[0], r[1]) for r in recorded(h)] == [("a", 200)]
+
+
+async def test_stop_while_resuming_counts_position_reached(h):
+    await h.play(yt("a", duration=200))
+    h.ytdl.block("a")
+    h.end_early(40)
+    await settle()
+    assert h.voice.source is None  # resume still resolving
+    await h.player.stop()
+    await settle()
+    assert [(r[0], r[1]) for r in recorded(h)] == [("a", 40)]
+
+
+async def test_resume_giving_up_counts_position_reached(h):
+    await h.play(yt("a", duration=200), yt("b"))
+    h.end_early(40)
+    await settle()
+    h.ytdl.failing.add("a")
+    h.end_early(50)  # the resume of a now fails to load
+    await settle()
+    assert h.player.queue.current.title == "b"
+    assert [(r[0], r[1]) for r in recorded(h)] == [("a", 50)]
+
+
+async def test_resume_failing_on_last_track_counts_at_queue_end(h):
+    await h.play(yt("a", duration=200))
+    h.ytdl.failing.add("a")
+    h.end_early(40)
+    await settle()
+    assert h.kinds == ["track_start", "track_error", "queue_end"]
+    assert [(r[0], r[1]) for r in recorded(h)] == [("a", 40)]
+
+
+async def test_skip_while_resuming_counts_once(h):
+    await h.play(yt("a", duration=200), yt("b"))
+    h.ytdl.block("a")
+    h.end_early(40)
+    await settle()
+    assert await h.player.skip() is True
+    await settle()
+    assert h.player.queue.current.title == "b"
+    assert [(r[0], r[1]) for r in recorded(h)] == [("a", 40)]
+
+
+async def test_loop_track_replay_counts_again(h):
+    await h.play(yt("a", duration=60))
+    h.player.queue.loop = LoopMode.TRACK
+    h.finish()
+    await settle()
+    h.finish()
+    await settle()
+    assert [(r[0], r[1]) for r in recorded(h)] == [("a", 60), ("a", 60)]
+
+
+async def test_seek_counts_listened_by_position(h):
+    await h.play(yt("a", duration=200), yt("b"))
+    h.clock.now += 5
+    await h.player.seek(100)
+    h.clock.now += 5
+    await h.player.skip()
+    await settle()
+    assert [(r[0], r[1]) for r in recorded(h)] == [("a", 105)]
+
+
+async def test_autoplay_track_counts_without_requester(h):
+    h.storage.set_autoplay(GUILD, True)
+    h.ytdl.related_result = yt("r")
+    await h.play(yt("a", requester_id=7))
+    h.finish()
+    await settle()
+    h.finish()
+    await settle()
+    assert [(r[0], r[2]) for r in recorded(h)] == [("a", 7), ("r", None)]
+
+
+async def test_lazy_spotify_track_keeps_spotify_artist(h):
+    lazy = Track(title="Queen - Song", url=None, query="Queen - Song", duration=200, uploader="Queen", source="search")
+    h.ytdl.refreshed["Queen - Song"] = yt("q", uploader="Some Reupload Channel", duration=200)
+    await h.play(lazy)
+    h.finish()
+    await settle()
+    assert [(r[0], r[3]) for r in recorded(h)] == [("q", "Queen")]
+
+
+async def test_failing_record_play_does_not_break_playback(h):
+    def boom(*args, **kwargs):
+        raise RuntimeError("disk full")
+
+    h.storage.record_play = boom
+    await h.play(yt("a"), yt("b"))
+    h.finish()
+    await settle()
+    assert h.player.queue.current.title == "b"
+    assert h.kinds == ["track_start", "track_start"]

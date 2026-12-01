@@ -86,6 +86,7 @@ Intents: `guilds`, `voice_states`.
 | `/playlist list` | List guild playlists with track counts |
 | `/playlist show name:<text>` | Show tracks in a playlist |
 | `/playlist delete name:<text>` | Delete a playlist |
+| `/wrap [user]` | Weekly stats for the server, or one member (see §18) |
 
 Replies: success messages **public** ("Added **X** (3:45) — position 4"); errors **ephemeral**.
 
@@ -132,7 +133,7 @@ If the last track wasn't a YouTube video or no candidate is found, stop normally
 
 - **Not persisted:** queue, current track, loop mode, played history (lost on restart).
 - **Persisted (SQLite):** saved playlists (per guild, shared by all members), guild settings
-  (`autoplay`, `volume`).
+  (`autoplay`, `volume`), play history for `/wrap` (rolling 7 days only, see §18).
 - Saved playlist tracks store `title`, `url` (or lazy search query for unresolved Spotify items), `duration`.
 
 ## 12. Operations
@@ -179,3 +180,23 @@ If the last track wasn't a YouTube video or no candidate is found, stop normally
 - Loop mode resets on disconnect.
 - Progress bar is refreshed on events, not live-ticking (avoids rate limits).
 - Saving a playlist with an existing name overwrites it.
+
+## 18. Weekly wrap
+
+- **Play history:** a track counts as one *play* once it has played **≥ 30 s** (position-based,
+  paused time excluded; a seek counts by position reached). Recorded once when the play ends
+  (natural end, skip, stop, error, disconnect) with the seconds listened. Resumes after a premature
+  end belong to the same play; a loop-track replay is a new play; autoplay tracks count (no requester).
+- Stored per play: guild, start time (unix), song key (YouTube video id, else URL, else lowercased
+  title), title, artist, requester, duration, seconds listened.
+- **Artist:** the uploader with a trailing " - Topic", "VEVO" or "Official" / "Official (Artist)
+  Channel" stripped; for Spotify tracks the Spotify artist; with no uploader, the part of the title
+  before " - ", else "Unknown".
+- **Retention:** rolling 7 days; older rows are deleted at startup and hourly.
+- **`/wrap [user]`** (guild only, no voice requirement): public embed "🎧 Weekly wrap — <server name>"
+  (or "— <member display name>" with `user`, counting only that member's requests) over the last
+  7 days, with fields: Plays & listening time ("42 plays · 2h 13m"), Top songs (5), Top artists (5),
+  Top listeners (3, mentions; server view only), Busiest day (local weekday of the bot host).
+  Rankings: most plays first, ties to the most recently played; songs grouped by song key and shown
+  with their latest title; titles cut to 60 characters. Empty week → ephemeral
+  "No plays recorded in the last 7 days yet."

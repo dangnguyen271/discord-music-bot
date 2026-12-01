@@ -1,4 +1,7 @@
+import re
 import sqlite3
+import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,7 +34,30 @@ CREATE TABLE IF NOT EXISTS playlist_tracks (
     source TEXT NOT NULL,
     PRIMARY KEY (playlist_id, pos)
 );
+CREATE TABLE IF NOT EXISTS plays (
+    id INTEGER PRIMARY KEY,
+    guild_id INTEGER NOT NULL,
+    played_at REAL NOT NULL,
+    video_key TEXT NOT NULL,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    requester_id INTEGER,
+    duration INTEGER,
+    listened INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS plays_guild_time ON plays (guild_id, played_at);
 """
+
+TOP_SONGS = 5
+TOP_ARTISTS = 5
+TOP_LISTENERS = 3
+
+# Channel-name decorations that aren't part of the artist's name.
+_ARTIST_SUFFIXES = [
+    re.compile(r"(?<=\S)\s+-\s+Topic$"),
+    re.compile(r"(?<=\S)\s*VEVO$"),
+    re.compile(r"(?<=\S)[\s\-–—]+Official(?:\s+(?:Artist\s+)?Channel)?$", re.IGNORECASE),
+]
 
 
 @dataclass
@@ -42,6 +68,35 @@ class GuildSettings:
 
 class PlaylistError(Exception):
     pass
+
+
+@dataclass
+class WeeklyStats:
+    total_plays: int
+    total_seconds: int
+    top_songs: list[tuple[str, int]]
+    top_artists: list[tuple[str, int]]
+    top_listeners: list[tuple[int, int]]  # empty when filtered to one user
+    busiest_day: tuple[str, int] | None
+
+
+def normalize_artist(uploader: str | None, title: str) -> str:
+    """The artist to credit for a play.
+
+    Lazy Spotify tracks carry the Spotify artist as their uploader; YouTube
+    uploads carry the channel name, cleaned of "- Topic"/"VEVO"/"Official".
+    """
+    name = (uploader or "").strip()
+    if not name:
+        artist, sep, _ = title.partition(" - ")
+        return artist.strip() if sep and artist.strip() else "Unknown"
+    for suffix in _ARTIST_SUFFIXES:
+        name = suffix.sub("", name).strip()
+    return name
+
+
+def _song_key(track: Track) -> str:
+    return track.video_id or track.url or track.title.casefold()
 
 
 def _clean_name(name: str) -> tuple[str, str]:
@@ -170,3 +225,70 @@ class Storage:
             (guild_id, len(key), key, limit),
         ).fetchall()
         return [r[0] for r in rows]
+
+    # play history (/wrap)
+
+    def record_play(self, guild_id: int, track: Track, listened: int, played_at: float) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO plays (guild_id, played_at, video_key, title, artist, "
+                "requester_id, duration, listened) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    guild_id, played_at, _song_key(track), track.title,
+                    normalize_artist(track.uploader, track.title),
+                    track.requester_id, track.duration, listened,
+                ),
+            )
+
+    def prune_plays(self, older_than: float) -> int:
+        with self._conn:
+            cur = self._conn.execute("DELETE FROM plays WHERE played_at < ?", (older_than,))
+        return cur.rowcount
+
+    def weekly_stats(self, guild_id: int, since: float, user_id: int | None = None) -> WeeklyStats:
+        where = "guild_id = ? AND played_at >= ?"
+        params: tuple = (guild_id, since)
+        if user_id is not None:
+            where += " AND requester_id = ?"
+            params += (user_id,)
+
+        def top(select: str, group: str, limit: int, extra: str = "") -> list[tuple]:
+            # Most plays first; ties go to the most recently played. SQLite takes
+            # the bare `select` column from the row holding MAX(played_at).
+            rows = self._conn.execute(
+                f"SELECT {select}, COUNT(*) AS n, MAX(played_at) FROM plays "
+                f"WHERE {where}{extra} GROUP BY {group} ORDER BY n DESC, MAX(played_at) DESC LIMIT ?",
+                params + (limit,),
+            ).fetchall()
+            return [(r[0], r[1]) for r in rows]
+
+        total_plays, total_seconds = self._conn.execute(
+            f"SELECT COUNT(*), COALESCE(SUM(listened), 0) FROM plays WHERE {where}", params
+        ).fetchone()
+        listeners = []
+        if user_id is None:
+            listeners = top("requester_id", "requester_id", TOP_LISTENERS, " AND requester_id IS NOT NULL")
+        return WeeklyStats(
+            total_plays=total_plays,
+            total_seconds=total_seconds,
+            top_songs=top("title", "video_key", TOP_SONGS),
+            top_artists=top("artist", "artist", TOP_ARTISTS),
+            top_listeners=listeners,
+            busiest_day=self._busiest_day(where, params),
+        )
+
+    def _busiest_day(self, where: str, params: tuple) -> tuple[str, int] | None:
+        """The local weekday with the most plays; ties go to the most recent."""
+        counts: Counter[str] = Counter()
+        last: dict[str, float] = {}
+        rows = self._conn.execute(
+            f"SELECT played_at FROM plays WHERE {where} ORDER BY played_at", params
+        ).fetchall()
+        for (played_at,) in rows:
+            day = time.strftime("%A", time.localtime(played_at))
+            counts[day] += 1
+            last[day] = played_at
+        if not counts:
+            return None
+        day = max(counts, key=lambda d: (counts[d], last[d]))
+        return day, counts[day]

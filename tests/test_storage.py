@@ -1,7 +1,7 @@
 import pytest
 
 from musicbot.models import Track
-from musicbot.storage import GuildSettings, PlaylistError, Storage
+from musicbot.storage import GuildSettings, PlaylistError, Storage, WeeklyStats, normalize_artist
 
 
 @pytest.fixture
@@ -117,3 +117,164 @@ def test_playlist_names_prefix(db):
     assert db.playlist_names(1, "") == ["chaos", "Chill", "Rock"]
     assert db.playlist_names(1, "", limit=2) == ["chaos", "Chill"]
     assert db.playlist_names(1, "%") == []
+
+
+# --- play history (/wrap) -------------------------------------------------
+
+MONDAY_NOON = 1699876800.0  # 2023-11-13 12:00 UTC, a Monday
+DAY = 86400.0
+
+
+@pytest.fixture
+def utc(monkeypatch):
+    """Weekday names are computed in local time; pin it to UTC."""
+    import time
+
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def song(title, vid=None, uploader="Artist", requester=None, url=None, duration=200, source="youtube"):
+    if vid is not None:
+        url = f"https://www.youtube.com/watch?v={(vid * 11)[:11]}"
+    return Track(
+        title=title, url=url, uploader=uploader, requester_id=requester,
+        duration=duration, source=source,
+    )
+
+
+def test_empty_stats(db):
+    stats = db.weekly_stats(1, since=0)
+    assert stats == WeeklyStats(
+        total_plays=0, total_seconds=0, top_songs=[], top_artists=[],
+        top_listeners=[], busiest_day=None,
+    )
+
+
+def test_record_play_totals(db):
+    db.record_play(1, song("a", "a"), listened=100, played_at=MONDAY_NOON)
+    db.record_play(1, song("b", "b"), listened=45, played_at=MONDAY_NOON + 10)
+    stats = db.weekly_stats(1, since=0)
+    assert stats.total_plays == 2
+    assert stats.total_seconds == 145
+
+
+def test_record_play_stores_fields(db):
+    db.record_play(1, song("a", "a", uploader="Rick VEVO", requester=7, duration=212), 99, MONDAY_NOON)
+    row = db._conn.execute(
+        "SELECT guild_id, played_at, video_key, title, artist, requester_id, duration, listened FROM plays"
+    ).fetchone()
+    assert row == (1, MONDAY_NOON, "aaaaaaaaaaa", "a", "Rick", 7, 212, 99)
+
+
+def test_songs_grouped_by_video_id_with_latest_title(db):
+    db.record_play(1, song("New title", "a"), 60, MONDAY_NOON + 100)
+    db.record_play(1, song("Old title", "a"), 60, MONDAY_NOON)  # recorded later, played earlier
+    db.record_play(1, song("Other", "b"), 60, MONDAY_NOON + 50)
+    assert db.weekly_stats(1, since=0).top_songs == [("New title", 2), ("Other", 1)]
+
+
+def test_song_key_falls_back_to_url_then_title(db):
+    sc = "https://soundcloud.com/x/y"
+    db.record_play(1, song("SC one", url=sc, source="soundcloud"), 60, MONDAY_NOON)
+    db.record_play(1, song("SC two", url=sc, source="soundcloud"), 60, MONDAY_NOON + 1)
+    db.record_play(1, song("Lazy Song"), 60, MONDAY_NOON + 2)
+    db.record_play(1, song("lazy song"), 60, MONDAY_NOON + 3)
+    assert db.weekly_stats(1, since=0).top_songs == [("lazy song", 2), ("SC two", 2)]
+
+
+def test_top_songs_limited_to_five_ties_by_recency(db):
+    for i, vid in enumerate("abcdef"):
+        db.record_play(1, song(vid, vid), 60, MONDAY_NOON + i)
+    db.record_play(1, song("a", "a"), 60, MONDAY_NOON - 100)
+    stats = db.weekly_stats(1, since=0)
+    assert stats.top_songs == [("a", 2), ("f", 1), ("e", 1), ("d", 1), ("c", 1)]
+
+
+def test_top_artists_normalised_grouped_limited(db):
+    for i, uploader in enumerate(["X - Topic", "X", "XVEVO", "Y", "Z", "W", "V", "U"]):
+        db.record_play(1, song(f"s{i}", uploader=uploader), 60, MONDAY_NOON + i)
+    db.record_play(1, song("s8", uploader="Y"), 60, MONDAY_NOON + 8)
+    stats = db.weekly_stats(1, since=0)
+    assert stats.top_artists == [("X", 3), ("Y", 2), ("U", 1), ("V", 1), ("W", 1)]
+
+
+def test_top_listeners_excludes_autoplay_limited_to_three(db):
+    plays = [(7, 0), (7, 1), (8, 2), (9, 3), (10, 4), (None, 5), (None, 6), (None, 7)]
+    for requester, offset in plays:
+        db.record_play(1, song(f"s{offset}", requester=requester), 60, MONDAY_NOON + offset)
+    stats = db.weekly_stats(1, since=0)
+    assert stats.total_plays == 8
+    assert stats.top_listeners == [(7, 2), (10, 1), (9, 1)]
+
+
+def test_user_filter(db):
+    db.record_play(1, song("mine", "a", requester=7), 50, MONDAY_NOON)
+    db.record_play(1, song("mine", "a", requester=7), 50, MONDAY_NOON + 1)
+    db.record_play(1, song("theirs", "b", requester=8), 60, MONDAY_NOON + 2)
+    db.record_play(1, song("auto", "c"), 60, MONDAY_NOON + 3)
+    stats = db.weekly_stats(1, since=0, user_id=7)
+    assert stats.total_plays == 2
+    assert stats.total_seconds == 100
+    assert stats.top_songs == [("mine", 2)]
+    assert stats.top_listeners == []
+
+
+def test_since_cutoff_and_guild_isolation(db):
+    db.record_play(1, song("old", "a"), 60, MONDAY_NOON - 1)
+    db.record_play(1, song("new", "b"), 60, MONDAY_NOON)
+    db.record_play(2, song("elsewhere", "c"), 60, MONDAY_NOON + 1)
+    stats = db.weekly_stats(1, since=MONDAY_NOON)
+    assert stats.total_plays == 1
+    assert stats.top_songs == [("new", 1)]
+
+
+def test_busiest_day(db, utc):
+    db.record_play(1, song("a"), 60, MONDAY_NOON)
+    for i in range(3):
+        db.record_play(1, song("b"), 60, MONDAY_NOON + 3 * DAY + i)  # Thursday
+    db.record_play(1, song("c"), 60, MONDAY_NOON + 5 * DAY)
+    assert db.weekly_stats(1, since=0).busiest_day == ("Thursday", 3)
+
+
+def test_busiest_day_tie_prefers_most_recent(db, utc):
+    db.record_play(1, song("a"), 60, MONDAY_NOON + 4 * DAY)  # Friday
+    db.record_play(1, song("b"), 60, MONDAY_NOON + DAY)  # Tuesday
+    assert db.weekly_stats(1, since=0).busiest_day == ("Friday", 1)
+
+
+def test_prune_plays(db):
+    db.record_play(1, song("old"), 60, MONDAY_NOON - 1)
+    db.record_play(2, song("old2"), 60, MONDAY_NOON - 2)
+    db.record_play(1, song("new"), 60, MONDAY_NOON)
+    assert db.prune_plays(older_than=MONDAY_NOON) == 2
+    assert db.weekly_stats(1, since=0).top_songs == [("new", 1)]
+    assert db.weekly_stats(2, since=0).total_plays == 0
+    assert db.prune_plays(older_than=MONDAY_NOON) == 0
+
+
+@pytest.mark.parametrize(
+    ("uploader", "title", "expected"),
+    [
+        ("Rick Astley", "Never Gonna Give You Up", "Rick Astley"),
+        ("Rick Astley - Topic", "Never Gonna Give You Up", "Rick Astley"),
+        ("RickAstleyVEVO", "Never Gonna Give You Up", "RickAstley"),
+        ("Rick Astley VEVO", "x", "Rick Astley"),
+        ("Imagine Dragons Official", "x", "Imagine Dragons"),
+        ("Imagine Dragons - Official", "x", "Imagine Dragons"),
+        ("Imagine Dragons Official Channel", "x", "Imagine Dragons"),
+        ("Imagine Dragons Official Artist Channel", "x", "Imagine Dragons"),
+        ("Official HIGE DANDism", "x", "Official HIGE DANDism"),
+        ("Daft Punk, Pharrell Williams", "Get Lucky", "Daft Punk, Pharrell Williams"),
+        ("  Spaced  ", "x", "Spaced"),
+        (None, "Queen - Bohemian Rhapsody", "Queen"),
+        ("", "Queen - Bohemian Rhapsody", "Queen"),
+        (None, "Bohemian Rhapsody", "Unknown"),
+        ("VEVO", "Queen - Bohemian Rhapsody", "VEVO"),
+    ],
+)
+def test_normalize_artist(uploader, title, expected):
+    assert normalize_artist(uploader, title) == expected

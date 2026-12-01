@@ -1,6 +1,6 @@
 # musicbot
 
-A personal Discord music bot for a few friends' servers. Plays YouTube, YouTube Music, Spotify (track/album/playlist, resolved to YouTube), SoundCloud and direct audio URLs, with a queue, a now-playing control panel with "Suggested next" picks, per-server volume and autoplay, and shared saved playlists.
+A personal Discord music bot for a few friends' servers. Plays YouTube, YouTube Music, Spotify (track/album/playlist, resolved to YouTube), SoundCloud and direct audio URLs, with a queue, a now-playing control panel with "Suggested next" picks, per-server volume and autoplay, shared saved playlists, and a `/wrap` of the last 7 days.
 
 ## Setup
 
@@ -59,6 +59,7 @@ journalctl --user -u musicbot -f                    # follow logs
 | `/remove <position>` | Remove a track from the queue |
 | `/autoplay <on/off>` | Keep playing related tracks when the queue ends |
 | `/playlist save\|load\|list\|show\|delete` | Shared saved playlists per server |
+| `/wrap [user]` | Top songs, artists and listeners of the last 7 days (server or one member) |
 
 The bot leaves after 1 minute alone in a channel, or after 10 minutes idle or paused.
 
@@ -81,10 +82,12 @@ The bot leaves after 1 minute alone in a channel, or after 10 minutes idle or pa
 - `queue.py`: track queue with loop and shuffle
 - `player.py`: per-guild playback state machine over the voice client
 - `policy.py`: voice guard and idle/alone timeout rules
-- `storage.py`: SQLite for settings and saved playlists
+- `storage.py`: SQLite for settings, saved playlists and the 7-day play history
+- `wrap.py`: `/wrap` embed formatting
 - `panel.py`: now-playing embed, buttons, suggestions dropdown, progress bar
 - `cogs/music.py`: playback slash commands and panel controls
 - `cogs/panel_manager.py`: posting/editing the panel and fetching its suggestions
 - `cogs/playlists.py`: `/playlist` command group
+- `cogs/wrap.py`: `/wrap` command and hourly play-history pruning
 - `deploy/`: systemd units, install, update and bgutil scripts
 - `docs/`: `SPEC.md` and `MANUAL_TEST.md`

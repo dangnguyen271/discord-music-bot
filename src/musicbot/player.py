@@ -6,7 +6,7 @@ import shlex
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import discord
@@ -27,6 +27,8 @@ PREMATURE_END_SLACK = 5
 MAX_RESUMES = 3
 # A resumed source that then plays this many seconds without dying earns back the budget.
 RESUME_RESET_SECONDS = 30
+# A track played (excluding paused time) for at least this long counts as a play for /wrap.
+PLAY_COUNT_SECONDS = 30
 
 
 class _VoiceLost(Exception):
@@ -67,6 +69,7 @@ class GuildPlayer:
         on_event: EventHandler,
         audio_factory: AudioFactory = default_audio_factory,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         self.guild_id = guild_id
         self.queue = TrackQueue()
@@ -82,6 +85,7 @@ class GuildPlayer:
         self._on_event = on_event
         self._audio_factory = audio_factory
         self._clock = clock
+        self._wall_clock = wall_clock
         self._lock = asyncio.Lock()
         # Task running _run(); while alive it owns advancing the queue.
         self._task: asyncio.Task | None = None
@@ -99,6 +103,11 @@ class GuildPlayer:
         self._resume_start = 0  # position of the latest premature-end resume
         # Runner task while it awaits ytdl.stream() for queue.current; skip cancels it.
         self._resolving: asyncio.Task | None = None
+        # The play in progress: one fresh start of a track, spanning its
+        # premature-end resumes. Recorded once, when it ends (see _end_play).
+        self._play_track: Track | None = None
+        self._play_started = 0.0  # wall-clock time the play started
+        self._play_listened = 0  # position reached when its last source ended
 
     # --- state ---------------------------------------------------------------
 
@@ -248,9 +257,11 @@ class GuildPlayer:
         # `_current_error`; a dead ffmpeg may still surface as FFmpegProcessError,
         # so treat it like a clean end for the premature-end check.
         died_quietly = error is None or isinstance(error, FFmpegProcessError)
+        self._play_listened = position
         if died_quietly and not skipped and self._ended_early(track, position):
             self._task = asyncio.create_task(self._recover(track, position))
         else:
+            self._end_play()
             self._task = asyncio.create_task(self._after_track(error, skipped))
 
     @staticmethod
@@ -261,6 +272,13 @@ class GuildPlayer:
 
     async def _recover(self, track: Track, position: int) -> None:
         """Resume `track` at `position` with a fresh stream URL after it died early."""
+        try:
+            await self._try_resume(track, position)
+        finally:
+            if self._source is None:  # gave up, failed, or was skipped/stopped meanwhile
+                self._end_play()
+
+    async def _try_resume(self, track: Track, position: int) -> None:
         if self._resumes >= MAX_RESUMES:
             await self._emit(
                 "track_error", track, f"Playback kept failing for **{track.title}**, skipping"
@@ -376,10 +394,30 @@ class GuildPlayer:
             return True
         self._resumes = 0
         self.suggestions = []
+        self._begin_play(track, stream.track)
         if stream.track.video_id is not None:
             self.history.append(stream.track.video_id)
         await self._emit("track_start", stream.track)
         return True
+
+    def _begin_play(self, queued: Track, track: Track) -> None:
+        self._end_play()  # a pending play should already be over; don't lose it
+        if queued.url is None and queued.uploader:
+            # A lazy (Spotify) track: credit its artist, not the YouTube uploader.
+            track = replace(track, uploader=queued.uploader)
+        self._play_track = track
+        self._play_started = self._wall_clock()
+        self._play_listened = 0
+
+    def _end_play(self) -> None:
+        """Record the play in progress if it lasted long enough; at most once per play."""
+        track, self._play_track = self._play_track, None
+        if track is None or self._play_listened < PLAY_COUNT_SECONDS:
+            return
+        try:
+            self._storage.record_play(self.guild_id, track, self._play_listened, self._play_started)
+        except Exception:
+            log.exception("Could not record a play of %r in guild %s", track.title, self.guild_id)
 
     async def _park(self, track: Track) -> None:
         """Put `track` back at the front and stop the run until the next /play."""
@@ -405,6 +443,9 @@ class GuildPlayer:
         self._task = None
         if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
+        if self._source is not None:
+            self._play_listened = self.position
+        self._end_play()
         self.queue.clear()
         self.suggestions = []
         self._source = None
