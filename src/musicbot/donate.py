@@ -27,6 +27,12 @@ def qr_file() -> discord.File | None:
     return discord.File(io.BytesIO(data), filename="donate_qr.png")
 
 
+def qr_kwargs() -> dict[str, discord.File]:
+    """Keyword args for send()/send_message(): the QR attachment, or nothing if it's unavailable."""
+    qr = qr_file()
+    return {"file": qr} if qr is not None else {}
+
+
 class DonateCounter:
     """Counts song starts; True on every DONATE_EVERY-th."""
 
@@ -39,9 +45,3 @@ class DonateCounter:
 
     def reset(self) -> None:
         self._count = 0
-
-
-def qr_kwargs() -> dict[str, discord.File]:
-    """Keyword args for send()/send_message(): the QR attachment, or nothing if it's unavailable."""
-    qr = qr_file()
-    return {"file": qr} if qr is not None else {}

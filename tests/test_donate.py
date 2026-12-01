@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import discord
 import pytest
 
-from musicbot.cogs.donate import DonateCog
 from musicbot import donate as donate_mod
+from musicbot.cogs.donate import DonateCog
 from musicbot.donate import DONATE_TEXT, DonateCounter
 from musicbot.player import PlayerEvent
 
@@ -29,13 +29,16 @@ def test_counter_reset():
 
 
 class FakeChannel:
-    def __init__(self, error=None):
+    def __init__(self, error=None, no_files=False):
+        self.no_files = no_files
         self.sent: list[str] = []
         self.files: list[discord.File | None] = []
         self.error = error
 
     async def send(self, content, **kwargs):
-        if self.error:
+        if self.error or (self.no_files and "file" in kwargs):
+            if not self.error:
+                raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no")
             raise self.error
         self.sent.append(content)
         self.files.append(kwargs.get("file"))
@@ -147,3 +150,26 @@ async def test_missing_asset_sends_text_only_and_warns_once(no_asset, caplog):
     assert response.sent == [DONATE_TEXT]
     assert response.files == [None]
     assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+
+
+async def test_forbidden_attachment_falls_back_to_text(caplog):
+    channel = FakeChannel(no_files=True)
+    cog, _, _ = make_cog(channel)
+    for _ in range(3):
+        await cog.on_player_event(PlayerEvent("track_start", 1))
+    assert channel.sent == [DONATE_TEXT]
+    assert channel.files == [None]
+
+
+async def test_donate_command_forbidden_attachment_falls_back_to_text():
+    class Resp(FakeResponse):
+        async def send_message(self, content, **kwargs):
+            if "file" in kwargs:
+                raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no")
+            await super().send_message(content, **kwargs)
+
+    cog, _, _ = make_cog(FakeChannel())
+    response = Resp()
+    await cog.donate.callback(cog, SimpleNamespace(response=response))
+    assert response.sent == [DONATE_TEXT]
+    assert response.files == [None]

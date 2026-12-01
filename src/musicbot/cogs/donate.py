@@ -44,8 +44,16 @@ class DonateCog(commands.Cog, name="Donate"):
         player = self.bot.players.get(guild_id)
         if player.text_channel_id is None:
             return
+        channel = self.bot.get_cog("Music").panel.channel(player)
         try:
-            await self.bot.get_cog("Music").panel.channel(player).send(DONATE_TEXT, **qr_kwargs())
+            kwargs = qr_kwargs()
+            try:
+                await channel.send(DONATE_TEXT, **kwargs)
+            except discord.Forbidden:
+                if not kwargs:
+                    raise
+                # Probably missing Attach Files: retry with the text alone.
+                await channel.send(DONATE_TEXT)
         except (discord.NotFound, discord.Forbidden) as e:
             if guild_id not in self._warned:
                 self._warned.add(guild_id)
@@ -54,7 +62,13 @@ class DonateCog(commands.Cog, name="Donate"):
     @app_commands.command(description="Support the bot")
     @app_commands.guild_only()
     async def donate(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_message(DONATE_TEXT, **qr_kwargs())
+        kwargs = qr_kwargs()
+        try:
+            await interaction.response.send_message(DONATE_TEXT, **kwargs)
+        except discord.Forbidden:
+            if not kwargs:
+                raise
+            await interaction.response.send_message(DONATE_TEXT)
 
 
 async def setup(bot: MusicBot) -> None:

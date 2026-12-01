@@ -7,7 +7,7 @@ A personal Discord music bot for a few friends' servers. Plays YouTube, YouTube 
 ### 1. Discord application
 1. In the [Developer Portal](https://discord.com/developers/applications) create an application, open the **Bot** tab, click **Reset Token** and paste the token into `.env` as `DISCORD_TOKEN`. Never commit it.
 2. If you turn **Public Bot** off, also set **Installation → Install Link** to **None**.
-3. Under **Installation**, use **Guild Install** with scopes `bot` and `applications.commands`, and permissions: View Channels, Send Messages, Embed Links, Connect, Speak. Open the generated link to add the bot to a server.
+3. Under **Installation**, use **Guild Install** with scopes `bot` and `applications.commands`, and permissions: View Channels, Send Messages, Embed Links, Attach Files (for the donate QR), Connect, Speak. Open the generated link to add the bot to a server.
 4. For instant slash-command sync while developing: Discord **Settings → Advanced → Developer Mode**, right-click your server, **Copy Server ID**, and put it in `.env` as `DEV_GUILD_ID`. Leave it unset to sync globally.
 
 ### 2. Prerequisites
