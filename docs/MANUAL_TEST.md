@@ -25,6 +25,7 @@ Run in a private test server first, then once in the real server. Join a voice c
 - [ ] `/loop` off / track / queue
 - [ ] `/shuffle`
 - [ ] `/remove` valid and invalid position
+- [ ] `/move from:3` makes track 3 play next; `/move from:1 to:99` sends it to the end; `/move from:99` replies (only to you) "There's no track at position 99."
 - [ ] `/autoplay` on and off
 - [ ] `/playlist save`, `/playlist load`, `/playlist list`, `/playlist show`, `/playlist delete`
 - [ ] `/playlist save` with an existing name overwrites; autocomplete lists names

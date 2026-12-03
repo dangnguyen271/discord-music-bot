@@ -444,6 +444,25 @@ class MusicCog(commands.Cog, name="Music"):
             return
         await self.send(interaction, f"Removed {track_label(track)}")
 
+    @app_commands.command(name="move", description="Move a queued track, e.g. to play it next")
+    @app_commands.describe(position="Its position as shown in /queue", to="Where to put it (default 1: play next)")
+    @app_commands.rename(position="from")
+    async def move(
+        self,
+        interaction: discord.Interaction,
+        position: app_commands.Range[int, 1],
+        to: app_commands.Range[int, 1] = 1,
+    ) -> None:
+        if (player := await self.ensure_voice(interaction, wants_join=False)) is None:
+            return
+        try:
+            track, landed = player.queue.move(position, to)
+        except IndexError:
+            await self.send(interaction, f"There's no track at position {position}.", ephemeral=True)
+            return
+        where = "to play next" if landed == 1 else f"to position {landed}"
+        await self.send(interaction, f"Moved {track_label(track)} {where}")
+
     @app_commands.command(name="autoplay", description="Turn autoplay on or off")
     async def autoplay(self, interaction: discord.Interaction, enabled: bool) -> None:
         if (player := await self._settings_guard(interaction)) is None:

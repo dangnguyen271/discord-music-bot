@@ -51,6 +51,13 @@ class TrackQueue:
         del self._items[position - 1]
         return track
 
+    def move(self, position: int, to: int) -> tuple[Track, int]:
+        """Move the track at 1-based `position` to `to` (past the end → last); returns it and where it landed."""
+        track = self.remove(position)
+        to = min(max(to, 1), len(self._items) + 1)
+        self._items.insert(to - 1, track)
+        return track, to
+
     def clear(self) -> None:
         self.current = None
         self._items.clear()

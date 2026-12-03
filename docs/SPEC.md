@@ -80,6 +80,7 @@ Intents: `guilds`, `voice_states`.
 | `/loop mode:<off\|track\|queue>` | Loop mode (resets to off when bot disconnects) |
 | `/shuffle` | Shuffle upcoming queue (not the current track) |
 | `/remove position:<int>` | Remove upcoming item (1-based as shown in `/queue`) |
+| `/move from:<int> [to:<int>]` | Move an upcoming item; `to` defaults to 1 (play next), past the end → last. Replies "Moved <track> to play next" / "to position N"; bad `from` → ephemeral "There's no track at position N." |
 | `/autoplay enabled:<bool>` | Toggle autoplay; remembered per guild (default **off**) |
 | `/playlist save name:<text>` | Save current track + upcoming queue as a guild playlist (overwrites same name after confirm-free replace) |
 | `/playlist load name:<text> [next:bool]` | Enqueue saved playlist (autocomplete on name) |

@@ -94,3 +94,33 @@ def test_video_id():
     assert Track("x", "https://soundcloud.com/a/b", source="soundcloud").video_id is None
     assert Track("x", None, query="foo").video_id is None
     assert Track("x", "https://youtu.be/dQw4w9WgXcQ?t=3").video_id == "dQw4w9WgXcQ"
+
+
+def titles(q):
+    return [x.title for x in q.upcoming]
+
+
+@pytest.mark.parametrize(
+    ("src", "dst", "order", "landed"),
+    [
+        (4, 1, ["d", "a", "b", "c"], 1),
+        (1, 3, ["b", "c", "a", "d"], 3),
+        (2, 2, ["a", "b", "c", "d"], 2),
+        (1, 99, ["b", "c", "d", "a"], 4),  # past the end → last
+    ],
+)
+def test_move(src, dst, order, landed):
+    q = TrackQueue()
+    q.add([t("a"), t("b"), t("c"), t("d")])
+    track, position = q.move(src, dst)
+    assert (track.title, position) == ("abcd"[src - 1], landed)
+    assert titles(q) == order
+
+
+def test_move_invalid_source():
+    q = TrackQueue()
+    q.add([t("a")])
+    for bad in (0, 2):
+        with pytest.raises(IndexError):
+            q.move(bad, 1)
+    assert titles(q) == ["a"]

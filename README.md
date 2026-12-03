@@ -70,6 +70,7 @@ Never run it while the Docker bot is up with the same token.
 | `/loop <off\|track\|queue>` | Loop mode |
 | `/shuffle` | Shuffle upcoming tracks |
 | `/remove <position>` | Remove a track from the queue |
+| `/move <from> [to]` | Move a queued track; without `to` it plays next |
 | `/autoplay <on/off>` | Keep playing related tracks when the queue ends |
 | `/playlist save\|load\|list\|show\|delete` | Shared saved playlists per server |
 | `/wrap [period] [user]` | Top songs, artists and listeners of the last week (default), month, 3 months or year (server or one member) |
