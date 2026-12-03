@@ -75,7 +75,7 @@ class PlaylistError(Exception):
 
 
 @dataclass
-class WeeklyStats:
+class PlayStats:
     total_plays: int
     total_seconds: int
     top_songs: list[tuple[str, int]]
@@ -275,7 +275,7 @@ class Storage:
             cur = self._conn.execute("DELETE FROM plays WHERE played_at < ?", (older_than,))
         return cur.rowcount
 
-    def weekly_stats(self, guild_id: int, since: float, user_id: int | None = None) -> WeeklyStats:
+    def play_stats(self, guild_id: int, since: float, user_id: int | None = None) -> PlayStats:
         where = "guild_id = ? AND played_at >= ?"
         params: tuple = (guild_id, since)
         if user_id is not None:
@@ -298,7 +298,7 @@ class Storage:
         listeners = []
         if user_id is None:
             listeners = top("requester_id", "requester_id", TOP_LISTENERS, " AND requester_id IS NOT NULL")
-        return WeeklyStats(
+        return PlayStats(
             total_plays=total_plays,
             total_seconds=total_seconds,
             top_songs=top("title", "video_key", TOP_SONGS),

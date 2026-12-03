@@ -1,6 +1,6 @@
 # musicbot
 
-A personal Discord music bot for a few friends' servers. Plays YouTube, YouTube Music, Spotify (track/album/playlist, resolved to YouTube), SoundCloud and direct audio URLs, with a queue, a now-playing control panel with "Suggested next" picks, per-server volume and autoplay, shared saved playlists, and a `/wrap` of the last 7 days.
+A personal Discord music bot for a few friends' servers. Plays YouTube, YouTube Music, Spotify (track/album/playlist, resolved to YouTube), SoundCloud and direct audio URLs, with a queue, a now-playing control panel with "Suggested next" picks, per-server volume and autoplay, shared saved playlists, and a `/wrap` of the last week, month, 3 months or year.
 
 ## Setup
 
@@ -72,7 +72,7 @@ Never run it while the Docker bot is up with the same token.
 | `/remove <position>` | Remove a track from the queue |
 | `/autoplay <on/off>` | Keep playing related tracks when the queue ends |
 | `/playlist save\|load\|list\|show\|delete` | Shared saved playlists per server |
-| `/wrap [user]` | Top songs, artists and listeners of the last 7 days (server or one member) |
+| `/wrap [period] [user]` | Top songs, artists and listeners of the last week (default), month, 3 months or year (server or one member) |
 | `/donate [auto]` | Show the donation details with the payment QR image attached (also posted automatically after every 3rd song). `auto: on\|off` turns that automatic message on or off for the server (default on; the count restarts when toggled) |
 
 The bot leaves after 1 minute alone in a channel, or after 10 minutes idle or paused.

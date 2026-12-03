@@ -86,7 +86,7 @@ Intents: `guilds`, `voice_states`.
 | `/playlist list` | List guild playlists with track counts |
 | `/playlist show name:<text>` | Show tracks in a playlist |
 | `/playlist delete name:<text>` | Delete a playlist |
-| `/wrap [user]` | Weekly stats for the server, or one member (see §18) |
+| `/wrap [period] [user]` | Stats for the last week, month, 3 months or year, for the server or one member (see §18) |
 | `/donate [auto:on\|off]` | Post the donate text + payment QR. The same message is also posted automatically after every 3rd song start in a server. `auto` toggles that automatic message per guild (default **on**, anyone may change it, public reply, no donate text posted); the 3-song count restarts on toggle |
 
 Replies: success messages **public** ("Added **X** (3:45) — position 4"); errors **ephemeral**.
@@ -134,7 +134,7 @@ If the last track wasn't a YouTube video or no candidate is found, stop normally
 
 - **Not persisted:** queue, current track, loop mode, played history (lost on restart).
 - **Persisted (SQLite):** saved playlists (per guild, shared by all members), guild settings
-  (`autoplay`, `volume`, `donate_auto`), play history for `/wrap` (rolling 7 days only, see §18).
+  (`autoplay`, `volume`, `donate_auto`), play history for `/wrap` (rolling 365 days, see §18).
 - Saved playlist tracks store `title`, `url` (or lazy search query for unresolved Spotify items), `duration`.
 
 ## 12. Operations
@@ -188,7 +188,7 @@ If the last track wasn't a YouTube video or no candidate is found, stop normally
 - Progress bar is refreshed on events, not live-ticking (avoids rate limits).
 - Saving a playlist with an existing name overwrites it.
 
-## 18. Weekly wrap
+## 18. Wrap (week, month, 3 months, year)
 
 - **Play history:** a track counts as one *play* once it has played **≥ 30 s** (position-based,
   paused time excluded; a seek counts by position reached). Recorded once when the play ends
@@ -200,12 +200,15 @@ If the last track wasn't a YouTube video or no candidate is found, stop normally
   Channel" stripped; for Spotify tracks the Spotify artist; with no uploader, the part of the title
   before " - ", else "Unknown". Stored NFC-normalised; artists are grouped case-insensitively and
   shown with their latest spelling.
-- **Retention:** rolling 7 days; older rows are deleted at startup and hourly.
-- **`/wrap [user]`** (guild only, no voice requirement): public embed "🎧 Weekly wrap — <server name>"
-  (or "— <member display name>" with `user`, counting only that member's requests) over the last
-  7 days, with fields: Plays & listening time ("42 plays · 2h 13m"), Top songs (5), Top artists (5),
-  Top listeners (3, mentions; server view only), Busiest day (weekday in Vietnam time: the bot container runs with `TZ=Asia/Ho_Chi_Minh`).
+- **Retention:** rolling 365 days (the longest period); older rows are deleted at startup and hourly.
+  About 200 bytes per play on disk: ~5 MB a year at ~75 plays a day.
+- **`/wrap [period] [user]`** (guild only, no voice requirement): `period` is Week (7 days, default),
+  Month (30 days), 3 months (90 days) or Year (365 days). Public embed "🎧 <Weekly | Monthly | 3-month |
+  Yearly> wrap — <server name>" (or "— <member display name>" with `user`, counting only that member's
+  requests) over the last N days, footer "Last N days", with fields: Plays & listening time ("42 plays · 2h 13m"), Top songs (5), Top artists (5),
+  Top listeners (3, mentions; server view only), Busiest day (weekday in Vietnam time: the bot container runs with `TZ=Asia/Ho_Chi_Minh`; named
+  "Busiest weekday" for periods longer than a week).
   Rankings: most plays first, ties to the most recently played; songs grouped by song key and shown
-  with their latest title; titles cut to 60 characters. Empty week → ephemeral
-  "No plays recorded in the last 7 days yet." (with `user`: "No plays requested by <display name> in
-  the last 7 days.")
+  with their latest title; titles cut to 60 characters. No plays in the period → ephemeral
+  "No plays recorded in the last N days yet." (with `user`: "No plays requested by <display name> in
+  the last N days.")

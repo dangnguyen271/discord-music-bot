@@ -51,11 +51,12 @@ Run in a private test server first, then once in the real server. Join a voice c
 - [ ] Autoplay off: playback ends and the bot idles
 - [ ] The autoplay setting persists across a bot restart
 
-## Weekly wrap
+## Wrap
 - [ ] Play a track for over 30 s, then skip: `/wrap` shows 1 play with its title, artist and you as top listener
 - [ ] Skip a track within 30 s: `/wrap` does not count it
 - [ ] `/wrap user:<member>` shows only that member's plays and no "Top listeners"
 - [ ] `/wrap` in a server with no plays in the last 7 days replies (only to you) "No plays recorded in the last 7 days yet."
+- [ ] `/wrap period:` offers Week, Month, 3 months, Year; `period:Year` shows "🎧 Yearly wrap", footer "Last 365 days" and "Busiest weekday"
 - [ ] Plays survive a bot restart
 
 ## Edge cases

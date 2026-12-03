@@ -6,11 +6,19 @@ import pytest
 
 from musicbot.cogs.wrap import WrapCog
 from musicbot.models import Track
-from musicbot.storage import Storage, WeeklyStats
-from musicbot.wrap import EMPTY_MESSAGE, TITLE_LIMIT, build_wrap_embed, format_listening_time
+from musicbot.storage import Storage, PlayStats
+from musicbot.wrap import (
+    PERIODS,
+    RETENTION_DAYS,
+    TITLE_LIMIT,
+    build_wrap_embed,
+    empty_message,
+    format_listening_time,
+    member_empty_message,
+)
 
 
-def stats(**kw) -> WeeklyStats:
+def stats(**kw) -> PlayStats:
     defaults = dict(
         total_plays=42,
         total_seconds=2 * 3600 + 13 * 60 + 5,
@@ -20,7 +28,7 @@ def stats(**kw) -> WeeklyStats:
         busiest_day=("Friday", 12),
     )
     defaults.update(kw)
-    return WeeklyStats(**defaults)
+    return PlayStats(**defaults)
 
 
 def fields(embed):
@@ -36,14 +44,48 @@ def test_format_listening_time(seconds, expected):
 
 
 def test_empty_week_has_no_embed():
-    empty = WeeklyStats(0, 0, [], [], [], None)
+    empty = PlayStats(0, 0, [], [], [], None)
     assert build_wrap_embed(empty, "My Server") is None
-    assert EMPTY_MESSAGE == "No plays recorded in the last 7 days yet."
+    assert empty_message(PERIODS["week"]) == "No plays recorded in the last 7 days yet."
+
+
+def test_periods():
+    assert {k: (p.days, p.title) for k, p in PERIODS.items()} == {
+        "week": (7, "Weekly wrap"),
+        "month": (30, "Monthly wrap"),
+        "3months": (90, "3-month wrap"),
+        "year": (365, "Yearly wrap"),
+    }
+    assert RETENTION_DAYS == max(p.days for p in PERIODS.values()) == 365
+
+
+@pytest.mark.parametrize(
+    ("key", "title", "footer", "empty", "member_empty"),
+    [
+        ("month", "🎧 Monthly wrap — S", "Last 30 days", "No plays recorded in the last 30 days yet.",
+         "No plays requested by A\\*b in the last 30 days."),
+        ("3months", "🎧 3-month wrap — S", "Last 90 days", "No plays recorded in the last 90 days yet.",
+         "No plays requested by A\\*b in the last 90 days."),
+        ("year", "🎧 Yearly wrap — S", "Last 365 days", "No plays recorded in the last 365 days yet.",
+         "No plays requested by A\\*b in the last 365 days."),
+    ],
+)
+def test_longer_period_embed(key, title, footer, empty, member_empty):
+    period = PERIODS[key]
+    embed = build_wrap_embed(stats(), "S", period)
+    assert embed.title == title
+    assert embed.footer.text == footer
+    # Over more than a week the weekday is a pattern, not one specific day.
+    assert fields(embed)["Busiest weekday"] == "Friday — 12 plays"
+    assert "Busiest day" not in fields(embed)
+    assert empty_message(period) == empty
+    assert member_empty_message("A*b", period) == member_empty
 
 
 def test_server_embed():
     embed = build_wrap_embed(stats(), "My Server")
     assert embed.title == "🎧 Weekly wrap — My Server"
+    assert embed.footer.text == "Last 7 days"
     assert [f.name for f in embed.fields] == [
         "Plays & listening time", "Top songs", "Top artists", "Top listeners", "Busiest day",
     ]
@@ -110,7 +152,9 @@ def wrap_cog():
     song = Track(title="Song", url="https://www.youtube.com/watch?v=sssssssssss", uploader="Band")
     storage.record_play(1, replace(song, requester_id=7), 60, now - 60)
     storage.record_play(1, song, 60, now - 30)
-    storage.record_play(1, song, 60, now - 8 * 24 * 3600)  # outside the window
+    storage.record_play(1, song, 60, now - 8 * 24 * 3600)  # outside the week
+    storage.record_play(1, song, 60, now - 200 * 24 * 3600)  # only in the year
+    storage.record_play(1, song, 60, now - 400 * 24 * 3600)  # older than any period
     yield WrapCog(SimpleNamespace(storage=storage))
     storage.close()
 
@@ -121,7 +165,7 @@ def interaction():
 
 async def test_wrap_command_server_view(wrap_cog):
     i = interaction()
-    await wrap_cog.wrap.callback(wrap_cog, i, None)
+    await wrap_cog.wrap.callback(wrap_cog, i)
     [(content, embed, ephemeral)] = i.response.sent
     assert content is None and ephemeral is False
     assert embed.title == "🎧 Weekly wrap — Srv"
@@ -131,7 +175,7 @@ async def test_wrap_command_server_view(wrap_cog):
 
 async def test_wrap_command_member_view(wrap_cog):
     i = interaction()
-    await wrap_cog.wrap.callback(wrap_cog, i, SimpleNamespace(id=7, display_name="Alice"))
+    await wrap_cog.wrap.callback(wrap_cog, i, user=SimpleNamespace(id=7, display_name="Alice"))
     [(_, embed, _)] = i.response.sent
     assert embed.title == "🎧 Weekly wrap — Alice"
     assert fields(embed)["Plays & listening time"] == "1 play · 1m"
@@ -140,11 +184,47 @@ async def test_wrap_command_member_view(wrap_cog):
 async def test_wrap_command_empty_week_is_ephemeral(wrap_cog):
     i = interaction()
     i.guild.id = 2  # no plays in this server
-    await wrap_cog.wrap.callback(wrap_cog, i, None)
-    assert i.response.sent == [(EMPTY_MESSAGE, None, True)]
+    await wrap_cog.wrap.callback(wrap_cog, i)
+    assert i.response.sent == [("No plays recorded in the last 7 days yet.", None, True)]
 
 
 async def test_wrap_command_member_without_plays_is_ephemeral(wrap_cog):
     i = interaction()
-    await wrap_cog.wrap.callback(wrap_cog, i, SimpleNamespace(id=99, display_name="No*body"))
+    await wrap_cog.wrap.callback(wrap_cog, i, user=SimpleNamespace(id=99, display_name="No*body"))
     assert i.response.sent == [("No plays requested by No\\*body in the last 7 days.", None, True)]
+
+
+@pytest.mark.parametrize(("period", "plays", "title"), [
+    ("month", "3 plays · 3m", "🎧 Monthly wrap — Srv"),
+    ("3months", "3 plays · 3m", "🎧 3-month wrap — Srv"),
+    ("year", "4 plays · 4m", "🎧 Yearly wrap — Srv"),
+])
+async def test_wrap_command_period(wrap_cog, period, plays, title):
+    i = interaction()
+    await wrap_cog.wrap.callback(wrap_cog, i, period=period)
+    [(_, embed, _)] = i.response.sent
+    assert embed.title == title
+    assert fields(embed)["Plays & listening time"] == plays
+
+
+async def test_wrap_command_member_without_plays_in_period(wrap_cog):
+    i = interaction()
+    await wrap_cog.wrap.callback(wrap_cog, i, period="year", user=SimpleNamespace(id=99, display_name="Bob"))
+    assert i.response.sent == [("No plays requested by Bob in the last 365 days.", None, True)]
+
+
+def test_wrap_command_offers_the_four_periods(wrap_cog):
+    [param] = [p for p in wrap_cog.wrap.parameters if p.name == "period"]
+    assert [(c.name, c.value) for c in param.choices] == [
+        ("Week", "week"), ("Month", "month"), ("3 months", "3months"), ("Year", "year"),
+    ]
+    assert not param.required
+
+
+async def test_prune_keeps_a_year(wrap_cog):
+    await wrap_cog.prune.coro(wrap_cog)
+    i = interaction()
+    await wrap_cog.wrap.callback(wrap_cog, i, period="year")
+    [(_, embed, _)] = i.response.sent
+    assert fields(embed)["Plays & listening time"] == "4 plays · 4m"
+    assert wrap_cog.bot.storage.play_stats(1, since=0).total_plays == 4  # the 400-day-old play is gone

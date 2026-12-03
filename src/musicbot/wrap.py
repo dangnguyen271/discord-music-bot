@@ -1,20 +1,46 @@
-"""Pure formatting for the /wrap weekly statistics embed."""
+"""Pure formatting for the /wrap statistics embed, and the periods it covers."""
+
+from dataclasses import dataclass
 
 import discord
 from discord.utils import escape_markdown
 
-from musicbot.storage import WeeklyStats
+from musicbot.storage import PlayStats
 
-WINDOW_DAYS = 7
-WINDOW_SECONDS = WINDOW_DAYS * 24 * 3600
-EMPTY_MESSAGE = "No plays recorded in the last 7 days yet."
+
+@dataclass(frozen=True)
+class Period:
+    days: int
+    title: str
+
+    @property
+    def seconds(self) -> int:
+        return self.days * 24 * 3600
+
+
+# /wrap's `period` choices, in the order Discord shows them; the first is the default.
+PERIODS: dict[str, Period] = {
+    "week": Period(7, "Weekly wrap"),
+    "month": Period(30, "Monthly wrap"),
+    "3months": Period(90, "3-month wrap"),
+    "year": Period(365, "Yearly wrap"),
+}
+PERIOD_NAMES = {"week": "Week", "month": "Month", "3months": "3 months", "year": "Year"}
+DEFAULT_PERIOD = PERIODS["week"]
+# Play history is kept as long as the longest period needs.
+RETENTION_DAYS = max(p.days for p in PERIODS.values())
+RETENTION_SECONDS = RETENTION_DAYS * 24 * 3600
 # Song titles and artist names are cut to this many characters in the lists,
 # which keeps every field well under Discord's 1024-character limit.
 TITLE_LIMIT = 60
 
 
-def member_empty_message(display_name: str) -> str:
-    return f"No plays requested by {escape_markdown(display_name)} in the last {WINDOW_DAYS} days."
+def empty_message(period: Period = DEFAULT_PERIOD) -> str:
+    return f"No plays recorded in the last {period.days} days yet."
+
+
+def member_empty_message(display_name: str, period: Period = DEFAULT_PERIOD) -> str:
+    return f"No plays requested by {escape_markdown(display_name)} in the last {period.days} days."
 
 
 def _plays(n: int) -> str:
@@ -40,11 +66,11 @@ def _ranking(entries: list[tuple[str, int]]) -> str:
     return "\n".join(f"{i}. {label} — {_plays(n)}" for i, (label, n) in enumerate(entries, 1))
 
 
-def build_wrap_embed(stats: WeeklyStats, subject: str) -> discord.Embed | None:
-    """The /wrap embed for `subject` (server or member name); None for an empty week."""
+def build_wrap_embed(stats: PlayStats, subject: str, period: Period = DEFAULT_PERIOD) -> discord.Embed | None:
+    """The /wrap embed for `subject` (server or member name); None when nothing was played."""
     if stats.total_plays == 0:
         return None
-    embed = discord.Embed(title=f"🎧 Weekly wrap — {subject}"[:256], colour=discord.Colour.blurple())
+    embed = discord.Embed(title=f"🎧 {period.title} — {subject}"[:256], colour=discord.Colour.blurple())
     embed.add_field(
         name="Plays & listening time",
         value=f"{_plays(stats.total_plays)} · {format_listening_time(stats.total_seconds)}",
@@ -62,6 +88,8 @@ def build_wrap_embed(stats: WeeklyStats, subject: str) -> discord.Embed | None:
         )
     if stats.busiest_day is not None:
         day, n = stats.busiest_day
-        embed.add_field(name="Busiest day", value=f"{day} — {_plays(n)}", inline=False)
-    embed.set_footer(text=f"Last {WINDOW_DAYS} days")
+        # In a week each weekday is one day; over longer periods it is a pattern.
+        label = "Busiest day" if period.days <= 7 else "Busiest weekday"
+        embed.add_field(name=label, value=f"{day} — {_plays(n)}", inline=False)
+    embed.set_footer(text=f"Last {period.days} days")
     return embed
